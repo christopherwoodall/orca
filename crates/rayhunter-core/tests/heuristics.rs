@@ -430,3 +430,74 @@ fn plmn_format_and_match() {
     assert!(p.matches(&PlmnId::new([3, 1, 0], [2, 6, 0], 3)));
     assert!(!p.matches(&PlmnId::new([3, 1, 1], [2, 6, 0], 3)));
 }
+
+// ---------- diagnostic analyzer: coverage for the Marlin-list ----------
+// Every IMSI-exposing NAS message and each suspicious reject cause must
+// fire an informational alert; benign causes must stay silent.
+
+#[test]
+fn diagnostic_fires_on_identity_request_types() {
+    let mut engine = Engine::new();
+    for (id_type, name) in [
+        (IdentityType::Imsi, "IMSI"),
+        (IdentityType::Imei, "IMEI"),
+        (IdentityType::Imeisv, "IMEISV"),
+        (IdentityType::Tmsi, "TMSI"),
+    ] {
+        let mut out: AlertVec = [const { None }; 16];
+        engine.reset();
+        engine.feed(
+            &ControlPlaneEvent::Nas {
+                msg: NasMsg::IdentityRequest { id_type },
+                plmn: PlmnId::new([3, 1, 0], [2, 6, 0], 2),
+            },
+            &mut out,
+        );
+        let fired = out.into_iter().flatten().any(|a| {
+            a.analyzer == AnalyzerId::Diagnostic
+                && matches!(a.detail, AlertDetail::NasExposed { id_type: t } if t == id_type)
+        });
+        assert!(fired, "diagnostic must fire for {name} identity request");
+    }
+}
+
+#[test]
+fn diagnostic_fires_on_suspicious_reject_causes() {
+    // The Marlin-paper cause list mirrored from Rayhunter's diagnostic.rs.
+    for cause in [2u8, 3, 7, 8, 9, 11, 12, 15] {
+        let mut engine = Engine::new();
+        let mut out: AlertVec = [const { None }; 16];
+        engine.feed(
+            &ControlPlaneEvent::Nas {
+                msg: NasMsg::Reject { cause },
+                plmn: PlmnId::new([3, 1, 0], [2, 6, 0], 2),
+            },
+            &mut out,
+        );
+        let fired = out.into_iter().flatten().any(|a| {
+            a.analyzer == AnalyzerId::Diagnostic
+                && matches!(a.detail, AlertDetail::NasRejectCause { cause: c } if c == cause)
+        });
+        assert!(fired, "cause {cause} must fire diagnostic");
+    }
+}
+
+#[test]
+fn diagnostic_silent_on_benign_reject_cause() {
+    // Cause 16 (regular detach) and unknown codes: no alert.
+    for cause in [16u8, 40, 100] {
+        let mut engine = Engine::new();
+        let mut out: AlertVec = [const { None }; 16];
+        engine.feed(
+            &ControlPlaneEvent::Nas {
+                msg: NasMsg::Reject { cause },
+                plmn: PlmnId::new([3, 1, 0], [2, 6, 0], 2),
+            },
+            &mut out,
+        );
+        assert!(
+            out.into_iter().flatten().count() == 0,
+            "benign cause {cause} must not alert"
+        );
+    }
+}
