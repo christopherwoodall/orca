@@ -136,6 +136,29 @@ fn handle(cmd: &str) {
                 e
             ),
         }
+    } else if cmd == "DUMPIQ" {
+        // Emit the latest capture window as a compact hex blob the panel
+        // can parse into I/Q pairs (scope view). Format:
+        //   {"k":"iq","mhz":M,"t":T,"n":512,"hex":"..."}
+        // 512 words = 4096 hex chars — one long line, cheap to parse.
+        let mut hexbuf = [0u8; 4096];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (k, w) in crate::IQ_SNAPSHOT.iter().enumerate() {
+            let v = w.load(core::sync::atomic::Ordering::Relaxed);
+            let base = k * 8;
+            for b in 0..4 {
+                let byte = (v >> (b * 8)) as u8;
+                hexbuf[base + b * 2] = HEX[(byte >> 4) as usize];
+                hexbuf[base + b * 2 + 1] = HEX[(byte & 0xF) as usize];
+            }
+        }
+        let hex = core::str::from_utf8(&hexbuf).unwrap_or("");
+        esp_println::println!(
+            "{{\"k\":\"iq\",\"mhz\":{},\"t\":{},\"n\":512,\"hex\":\"{}\"}}",
+            crate::IQ_SNAPSHOT_MHZ.load(core::sync::atomic::Ordering::Relaxed),
+            crate::IQ_SNAPSHOT_TICK.load(core::sync::atomic::Ordering::Relaxed),
+            hex
+        );
     } else {
         esp_println::println!(
             "{{\"k\":\"cfg\",\"err\":\"unknown command\"}}"

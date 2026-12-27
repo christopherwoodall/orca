@@ -25,6 +25,16 @@ include!(concat!(env!("OUT_DIR"), "/pss_templates.rs"));
 
 use esp_hal::main as entry;
 
+/// Latest capture window for the host scope view. Written by the scan
+/// loop (single producer), read by the UART command handler on request
+/// (DUMPIQ) — same core, so plain atomics for metadata suffice.
+static IQ_SNAPSHOT: [core::sync::atomic::AtomicU32; 512] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 512];
+static IQ_SNAPSHOT_MHZ: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static IQ_SNAPSHOT_TICK: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 /// Integer PSS search over the const templates (no f64, no alloc).
 fn pss_search(window: &[dsp_phy::iq::Sample]) -> (usize, usize, i64, i64) {
     const SCALE: i64 = 1 << 16;
@@ -105,6 +115,7 @@ fn main() -> ! {
 
     let mut tick: u32 = 0;
     let mut scan_idx: usize = 0;
+    let mut last_ring_pos: usize = usize::MAX;
     loop {
         // Host command channel (panel pushes scan-list changes here).
         uart_cmd::poll();
@@ -169,9 +180,14 @@ fn main() -> ! {
             // current write position, then copy the most recent window.
             const SNAP: usize = 512;
             let mut words = [0u32; SNAP];
+            // Capture-liveness: the ring write position must have advanced
+            // since the last cycle; if it froze, the engine stalled and
+            // every downstream reading would be stale.
+            let pos_now = rx::ring_pos();
+            let ring_live = pos_now != last_ring_pos;
+            last_ring_pos = pos_now;
             {
-                let end = rx::ring_pos();
-                let start = end + (2 * rx::BANK_WORDS) - SNAP;
+                let start = pos_now + (2 * rx::BANK_WORDS) - SNAP;
                 for k in 0..SNAP {
                     let idx = (start + k) % (2 * rx::BANK_WORDS);
                     let addr = if idx < rx::BANK_WORDS {
@@ -182,6 +198,14 @@ fn main() -> ! {
                     words[k] = unsafe { addr.add(idx % rx::BANK_WORDS).read_volatile() };
                 }
             }
+            // Stash the latest capture for the panel's /api/iq scope view
+            // (single producer: the scan loop; the UART command reader only
+            // reads the snapshot under the same core).
+            for (k, &w) in words.iter().enumerate() {
+                IQ_SNAPSHOT[k].store(w, core::sync::atomic::Ordering::Relaxed);
+            }
+            IQ_SNAPSHOT_MHZ.store(tuned_mhz, core::sync::atomic::Ordering::Relaxed);
+            IQ_SNAPSHOT_TICK.store(tick, core::sync::atomic::Ordering::Relaxed);
             {
                 let mut distinct = 1u32;
                 for k in 1..words.len() {
@@ -227,14 +251,16 @@ fn main() -> ! {
                 // Always report the measurement, not just hits: the host
                 // UI shows per-frequency signal state honestly.
                 esp_println::println!(
-                    "{{\"t\":{},\"k\":\"pss\",\"mhz\":{},\"q\":{},\"n2\":{},\"off\":{},\"rssi\":{},\"agc\":{}}}",
+                    "{{\"t\":{},\"k\":\"pss\",\"mhz\":{},\"q\":{},\"n2\":{},\"off\":{},\"rssi\":{},\"agc\":{},\"sync\":{},\"live\":{}}}",
                     tick,
                     tuned_mhz,
                     quality,
                     n_id2,
                     off,
                     rssi,
-                    rx::agc_index()
+                    rx::agc_index(),
+                    quality > 10,
+                    ring_live
                 );
                 if quality > 10 {
                     // Cell found: derive PCI from PSS (SSS pending) and

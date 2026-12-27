@@ -22,7 +22,10 @@ web dashboard — while **never transmitting**.
     PCI/TAC/PLMN changes, RF power anomalies.
   - *Simulation/replay only* (requires an active UE): post-auth IMSI requests,
     null cipher (EEA0), forced 2G downgrade redirects.
-- **Live web dashboard** (mobile-responsive, LAN-served) with per-band signal
+- **Live web dashboard** (mobile-responsive, LAN-served): per-band signal bars +
+  sync/capture-health indicators, an **RF Scope** tab (I/Q oscilloscope, 256-bin FFT
+  spectrum, scrolling waterfall spectrogram of the raw DMA captures) and a
+  **packet capture** tab (full telemetry record, downloadable as JSONL)
   meters, alert banner, and runtime band configuration pushed to the device
   over serial.
 - **Fixed-point DSP** — no heap, no runtime floating point in hot paths; PSS
@@ -79,15 +82,36 @@ panel/                  web dashboard + serial bridge
 - **Strictly receive-only on licensed frequencies.** The TX control register is
   never written; the PHY TX path is explicitly powered down
   (`rom_pbus_xpd_tx_off`); a TX-audit counter is streamed and must stay 0.
-- GPL reference repos ([esp-sdr](https://github.com/ESPARGOS/esp-sdr),
-  [espsoup](https://github.com/pit711/espsoup-firmware),
-  [esp32-space-observatory](https://github.com/Keven-Crick/esp32-space-observatory),
-  [rayhunter](https://github.com/EFForg/rayhunter)) were audited for
-  **hardware facts only** (register maps, LO envelopes, heuristic
-  descriptions). The implementation is clean-room from 3GPP TS 36.211/36.212/36.331.
-  [newmodem](https://github.com/HeroesLament/newmodem) (MIT/Apache) provided
-  the Rust architecture reference.
+
+## Credits & prior art
+
+This project stands on the shoulders of several efforts. The reference
+repositories below were **audited statically, never built or executed**, and
+contributed **hardware facts and architecture only** — every line of ORCA is
+clean-room, written from 3GPP TS 36.211/36.212/36.331 and the audited facts.
+
+- **[EFF Rayhunter](https://github.com/EFForg/rayhunter)** ([docs](https://efforg.github.io/rayhunter/)) —
+  the template for CSS/IMSI-catcher detection: the diagnostic log → control-plane
+  event → analyzer architecture, the specific heuristics (null cipher, identity
+  request after auth, 2G downgrade redirects, SIB anomalies), and the
+  passive-vs-active detection split. ORCA's `rayhunter-core` is a tech-agnostic
+  port of that detection philosophy onto an SDR instead of a Qualcomm baseband.
+- **[newmodem / nrwave](https://github.com/HeroesLament/newmodem)** (MIT/Apache) —
+  proof that a `no_std`, heap-free Rust ESP32-S3 can drive the Wi-Fi radio's
+  undocumented dump engine as a raw I/Q receiver, and the bring-up recipe:
+  ROM pbus work-mode calls, PHY_RF_CAL_NONE init path, the capture register
+  sequence, and the 6/5 LO-divider reach below 2196 MHz. ORCA's `firmware/`
+  mirrors that architecture at register level.
+- **[esp-sdr / ESPARGOS](https://github.com/ESPARGOS/esp-sdr)** (GPL-3.0,
+  hardware facts only) — the qualification data for the dump engine: SRAM
+  owner encoding, capture register semantics, 16 MS/s rate bit, and the
+  alternate LO plan (1842–2209 MHz via 1.2× PLL + I²C divider select) that
+  ORCA clean-roomed in `firmware/src/tune.rs`.
+- **[esp32-space-observatory](https://github.com/Keven-Crick/esp32-space-observatory)**
+  (GPL-3.0, hardware facts only) — the receive-only SDR discipline and the
+  demonstration that ESP32-family radios can decode real 5G NR/LTE downlinks
+  (Starlink D2C among others) from raw captures.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT No-Claude — see [LICENSE](LICENSE).

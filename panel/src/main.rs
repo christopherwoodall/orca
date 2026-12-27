@@ -25,6 +25,8 @@ pub struct BandState {
     pub hits: u32,        // sustained-sync detections
     pub n_id2: u32,       // last PSS root (0..2) when synced
     pub last_seen: u64,   // telemetry tick
+    pub sync: bool,       // PSS correlation above detection threshold
+    pub live: bool,       // DMA ring advanced this cycle (capture healthy)
 }
 
 /// Shared state: latest telemetry lines + current config.
@@ -41,6 +43,8 @@ pub struct PanelState {
     pub alerts: u32,
     pub ticks: u64,
     pub tx_audit: u32,
+    /// Latest raw IQ capture for the scope tab: (mhz, tick, hex words).
+    pub iq: Option<(u32, u32, String)>,
 }
 
 /// RX-only LO envelopes (must match firmware/src/tune.rs).
@@ -125,8 +129,8 @@ fn reader_thread(
                             line.clear();
                         } else {
                             line.push(byte[0]);
-                            if line.len() > 512 {
-                                line.clear(); // runaway line guard
+                            if line.len() > 5200 {
+                                line.clear(); // runaway line guard (IQ dumps are ~4.3 KB)
                             }
                         }
                     }
@@ -224,6 +228,40 @@ body {{
   font-size:15px; line-height:1.45;
 }}
 .wrap {{ max-width:52rem; margin:0 auto; padding:0 .9rem; }}
+/* Tabs */
+.tabs {{ display:flex; gap:.4rem; margin:.9rem 0; }}
+.tab {{
+  background:var(--panel); color:var(--dim); border:1px solid var(--line); border-radius:9px;
+  padding:.5rem 1.1rem; font-size:.8rem; font-weight:600; font-family:inherit;
+  cursor:pointer; touch-action:manipulation;
+}}
+.tab.on {{ color:#fff; border-color:var(--blue); background:#12233c; }}
+
+/* Scope */
+canvas {{ width:100%; display:block; background:#07090d; border:1px solid var(--line);
+         border-radius:8px; margin:.4rem 0 .2rem; }}
+.scope-label {{ font-size:.66rem; color:var(--faint); margin:.2rem 0 .9rem; }}
+
+/* Sync badge */
+.badge {{ display:inline-block; font-size:.58rem; font-weight:700; letter-spacing:.06em;
+         border-radius:4px; padding:.1rem .35rem; margin-left:.45rem; vertical-align:middle; }}
+.badge.sync {{ background:#0f2e1d; color:var(--green); border:1px solid #196c2e; }}
+.badge.dead {{ background:#3a0d0d; color:var(--red); border:1px solid #b62324; }}
+
+.about p {{ margin:.6rem 0; font-size:.85rem; color:var(--txt); line-height:1.55; }}
+.cap-tools {{ display:flex; gap:.45rem; margin:.4rem 0 .8rem; flex-wrap:wrap; }}
+.rec {{ padding:.5rem .6rem; border-bottom:1px solid var(--line); font-size:.72rem;
+       font-family:ui-monospace,SF Mono,Menlo,monospace; cursor:pointer; }}
+.rec:hover {{ background:#141a24; }}
+.rec .rk {{ font-weight:700; margin-right:.6em; }}
+.rec .rk.alert {{ color:var(--red); }}
+.rec .rk.cell {{ color:var(--green); }}
+.rec .rk.pss {{ color:var(--amber); }}
+.rec .rk.iq {{ color:var(--violet); }}
+.rec .rk.cfg {{ color:var(--blue); }}
+.rec .rmeta {{ color:var(--dim); }}
+#caplist {{ max-height:48vh; overflow-y:auto; -webkit-overflow-scrolling:touch; }}
+
 @media (min-width:700px) {{ .wrap {{ padding:0 1.5rem; }} body {{ font-size:16px; }} }}
 
 /* Header */
@@ -333,6 +371,14 @@ button.go:active {{ background:#2f7fe0; }}
 </div>
 </div></header>
 <div class="wrap">
+<div class="tabs" role="tablist">
+<button class="tab on" id="tab-mon" onclick="showTab('mon')" role="tab">Monitor</button>
+<button class="tab" id="tab-scope" onclick="showTab('scope')" role="tab">RF Scope</button>
+<button class="tab" id="tab-cap" onclick="showTab('cap')" role="tab">Capture</button>
+<button class="tab" id="tab-about" onclick="showTab('about')" role="tab">About</button>
+</div>
+
+<div id="pane-mon">
 <div id="banner" class="alert ok">No anomalies detected (passive monitoring)</div>
 
 <div class="card">
@@ -360,6 +406,45 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="ct"><h2>Event log</h2><span>live JSONL telemetry</span></div>
 <div id="log"></div>
 </div>
+</div><!-- /pane-mon -->
+
+<div id="pane-scope" style="display:none">
+<div class="card">
+<div class="ct"><h2>RF Scope</h2><span id="scopeinfo">live I/Q from the ESP32-S3 dump engine</span></div>
+<canvas id="wave" height="140"></canvas>
+<div class="scope-label">I/Q waveform — latest 512 samples (16 MS/s, tuned band)</div>
+<canvas id="spec" height="160"></canvas>
+<div class="scope-label">Spectrum — 256-bin power vs frequency offset from LO</div>
+<canvas id="wf" height="180"></canvas>
+<div class="scope-label">Waterfall — spectrum history (newest at top)</div>
+<div class="foot">Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM). Receive-only; no transmission ever occurs (tx_audit counter stays 0).</div>
+</div>
+</div><!-- /pane-scope -->
+
+<div id="pane-cap" style="display:none">
+<div class="card">
+<div class="ct"><h2>Packet capture</h2><span id="capinfo">0 records</span></div>
+<div class="cap-tools">
+<button class="preset" id="cap-pause" onclick="capPause()">Pause</button>
+<button class="preset" id="cap-clear" onclick="capClear()">Clear</button>
+<button class="preset" id="cap-dl" onclick="capDownload()">Download .jsonl</button>
+</div>
+<div id="caplist"></div>
+<div class="foot">Full-fidelity record of every telemetry frame the device has sent since page load (t, kind, payload). Hex I/Q blobs are linked per record. Download gives the same data as newline-delimited JSON for offline analysis in Wireshark-adjacent tooling or your own scripts.</div>
+</div>
+</div><!-- /pane-cap -->
+
+<div id="pane-about" style="display:none">
+<div class="card">
+<div class="ct"><h2>About ORCA</h2><span>how it works</span></div>
+<div class="about">
+<p><b>ORCA</b> is a passive cell-site simulator (CSS / IMSI-catcher) detector built on an ESP32-S3's undocumented Wi-Fi radio, driven as a receive-only SDR. It scans LTE bands, searches for Primary Sync Signals, and runs the same class of detection heuristics EFF's Rayhunter pioneered — entirely without a baseband.</p>
+<p><b>RX-only guarantee:</b> three layers — the TX control register is never written, TX PHY functions are never linked, and a runtime audit counter must stay 0. The ESP32-S3 LO tunes 2196–2806 MHz directly and 1842–2209 MHz via the 6/5 divider path (clean-roomed from esp-sdr).</p>
+<p><b>Signal chain:</b> dump-engine DMA ring → 10-bit I/Q unpack → DC correction → fixed-gain power (bars) → 3-root PSS correlation (sync + PCI root) → detection engine (9 analyzers). Full LTE SSS/PBCH decode and SIB parsing run in the host sim harness.</p>
+<p><b>Credits:</b> Rayhunter (EFF) — detection heuristics · newmodem — ESP32-S3 RX engine bring-up · esp-sdr / ESPARGOS — LO divider & capture registers · esp32-space-observatory — SDR techniques. See the README for full citations.</p>
+</div>
+</div>
+</div><!-- /pane-about -->
 
 <div class="foot" style="text-align:center;margin:1.2rem 0 .4rem">
 ORCA — clean-room passive IMSI-catcher detection inspired by EFF Rayhunter · strictly receive-only · MIT-No-Claude license
@@ -390,13 +475,21 @@ function bandRow(b) {{
     bars += `<i class='sg${{s<=level?(" on"+warn):""}}'></i>`;
   }}
   const rat = b.band + (b.tech ? ' · ' + b.tech : '');
+  const badge = b.live === false ? '<span class="badge dead">CAPTURE STALLED</span>' : '';
   return `<div class="band">
     <span class="bars">${{bars}}</span>
     <div class="bfreq">
-      <div class="f">${{b.mhz}} MHz <span class="rat">(${{rat}})</span></div>
+      <div class="f">${{b.mhz}} MHz <span class="rat">(${{rat}})</span>${{badge}}</div>
     </div>
     <div class="bstate ${{st[1]}}">${{st[0]}}</div>
   </div>`;
+}}
+
+function showTab(t) {{
+  for (const k of ['mon','scope','about']) {{
+    document.getElementById('pane-'+k).style.display = (k===t) ? '' : 'none';
+    document.getElementById('tab-'+k).classList.toggle('on', k===t);
+  }}
 }}
 
 async function refresh() {{
@@ -434,6 +527,180 @@ async function apply() {{
     document.getElementById('msg').textContent = await r.text();
   }} catch (e) {{ document.getElementById('msg').textContent = '' + e; }}
 }}
+
+// ---- RF Scope: waveform + FFT + waterfall over /api/iq ----
+const N = 512, BINS = 256;
+function hexWords(hex) {{
+  const out = new Uint32Array(hex.length / 8);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i*8, 8), 16);
+  return out;
+}}
+function unpack(w) {{
+  // 10-bit fields, I in [0:10), Q in [10:20) — signed, scaled to i16 <<6 (matches firmware unpack_word)
+  const i10 = w & 0x3FF, q10 = (w >> 10) & 0x3FF;
+  const si = (i10 << 22) >> 22, sq = (q10 << 22) >> 22;
+  return [si << 6, -(sq << 6)];
+}}
+function fitCanvas(c) {{
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.height;
+  if (c.width !== w * dpr) {{ c.width = w * dpr; c.style.height = h + 'px'; }}
+  const x = c.getContext('2d');
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return x;
+}}
+let wfRows = [];
+async function scope() {{
+  if (document.getElementById('pane-scope').style.display === 'none') return;
+  try {{
+    const r = await fetch('/api/iq');
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j.hex) return;
+    const words = hexWords(j.hex);
+    if (words.length < N) return;
+    // Waveform
+    const wc = document.getElementById('wave');
+    const wx = fitCanvas(wc);
+    const W = wc.clientWidth, H = wc.height;
+    wx.fillStyle = '#07090d'; wx.fillRect(0, 0, W, H);
+    wx.strokeStyle = '#1f2733'; wx.beginPath(); wx.moveTo(0, H/2); wx.lineTo(W, H/2); wx.stroke();
+    for (const [col, sign] of [['#4d9fff', 1], ['#e3b341', -1]]) {{
+      wx.strokeStyle = col; wx.lineWidth = 1.2; wx.beginPath();
+      for (let k = 0; k < N; k++) {{
+        const v = unpack(words[k])[sign > 0 ? 0 : 1] / 32768;
+        const y = H/2 - v * H * 0.45;
+        const x = k / N * W;
+        k === 0 ? wx.moveTo(x, y) : wx.lineTo(x, y);
+      }}
+      wx.stroke();
+    }}
+    // FFT (radix-2, real inputs packed as complex, Hann window)
+    const re = new Float64Array(BINS), im = new Float64Array(BINS);
+    for (let k = 0; k < BINS; k++) {{
+      const [i, q] = unpack(words[k]);
+      const hann = 0.5 * (1 - Math.cos(2 * Math.PI * k / (BINS - 1)));
+      re[k] = i / 32768 * hann; im[k] = q / 32768 * hann;
+    }}
+    // in-place iterative FFT
+    for (let len = 2; len <= BINS; len <<= 1) {{
+      const ang = -2 * Math.PI / len;
+      for (let i = 0; i < BINS; i += len) {{
+        for (let j = 0; j < len/2; j++) {{
+          const c = Math.cos(ang*j), s = Math.sin(ang*j);
+          const tr = re[i+j+len/2]*c - im[i+j+len/2]*s;
+          const ti = re[i+j+len/2]*s + im[i+j+len/2]*c;
+          re[i+j+len/2] = re[i+j] - tr; im[i+j+len/2] = im[i+j] - ti;
+          re[i+j] += tr; im[i+j] += ti;
+        }}
+      }}
+    }}
+    const mag = new Float64Array(BINS);
+    let mx = 1e-9;
+    for (let k = 0; k < BINS; k++) {{ mag[k] = Math.hypot(re[k], im[k]); if (mag[k] > mx) mx = mag[k]; }}
+    // Spectrum: shift so LO (DC) is centered
+    const sc = document.getElementById('spec');
+    const sx = fitCanvas(sc);
+    const SW = sc.clientWidth, SH = sc.height;
+    sx.fillStyle = '#07090d'; sx.fillRect(0, 0, SW, SH);
+    sx.strokeStyle = '#4d9fff'; wx.lineWidth = 1;
+    sx.beginPath();
+    for (let k = 0; k < BINS; k++) {{
+      const kk = (k + BINS/2) % BINS; // fftshift
+      const db = 20 * Math.log10(mag[kk] / mx + 1e-12);
+      const y = SH - Math.max(0, (db + 70) / 70) * SH;
+      const x = k / BINS * SW;
+      k === 0 ? sx.moveTo(x, y) : sx.lineTo(x, y);
+    }}
+    sx.stroke();
+    // Waterfall: push magnitudes (dB, normalized), draw last 90 rows
+    const row = new Uint8Array(BINS);
+    for (let k = 0; k < BINS; k++) {{
+      const db = 20 * Math.log10(mag[k] / mx + 1e-12);
+      row[k] = Math.max(0, Math.min(255, Math.round((db + 70) / 70 * 255)));
+    }}
+    wfRows.push(row);
+    if (wfRows.length > 90) wfRows.shift();
+    const fc = document.getElementById('wf');
+    const fx = fitCanvas(fc);
+    const FW = fc.clientWidth, FH = fc.height;
+    fx.fillStyle = '#07090d'; fx.fillRect(0, 0, FW, FH);
+    const img = fx.createImageData(FW, FH);
+    // nearest-neighbor map: x -> bin (fftshifted), y -> row
+    for (let y = 0; y < FH; y++) {{
+      const ri = Math.min(wfRows.length - 1, Math.floor(y / FH * wfRows.length));
+      const r = wfRows[wfRows.length - 1 - ri]; // newest at top
+      for (let x = 0; x < FW; x++) {{
+        const bin = ((Math.floor(x / FW * BINS) + BINS/2) % BINS) | 0;
+        const v = r[bin] / 255;
+        // inferno-like colormap
+        const o = (y * FW + x) * 4;
+        img.data[o]   = Math.round(255 * Math.min(1, 1.5 * v));
+        img.data[o+1] = Math.round(255 * Math.min(1, v * v));
+        img.data[o+2] = Math.round(255 * Math.min(1, Math.max(0, 1.4 * v - 0.4)));
+        img.data[o+3] = 255;
+      }}
+    }}
+    fx.putImageData(img, 0, 0);
+    document.getElementById('scopeinfo').textContent =
+      'live I/Q · ' + j.mhz + ' MHz · capture t=' + j.t;
+  }} catch (e) {{}}
+}}
+setInterval(scope, 1200);
+
+// ---- Capture tab: full-fidelity telemetry record ----
+let capRecords = [];   // raw JSON strings, newest last
+let capPaused = false;
+function capPause() {{
+  capPaused = !capPaused;
+  document.getElementById('cap-pause').textContent = capPaused ? 'Resume' : 'Pause';
+}}
+function capClear() {{ capRecords = []; renderCap(); }}
+function capDownload() {{
+  const blob = new Blob([capRecords.join('\n') + '\n'], {{type:'application/jsonl'}});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'orca-capture-' + Date.now() + '.jsonl';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}}
+function renderCap() {{
+  const list = document.getElementById('caplist');
+  // show newest 200
+  const shown = capRecords.slice(-200).reverse();
+  list.innerHTML = shown.map(r => {{
+    let kind = '?', meta = '';
+    try {{
+      const o = JSON.parse(r);
+      kind = o.k || '?';
+      const parts = [];
+      for (const [key, v] of Object.entries(o)) {{
+        if (key === 'k' || key === 'hex') continue;
+        parts.push(key + '=' + v);
+      }}
+      meta = parts.join(' ');
+    }} catch (e) {{ meta = r; }}
+    return `<div class="rec"><span class="rk ${{kind}}">${{kind}}</span><span class="rmeta">${{meta}}</span></div>`;
+  }}).join('');
+  document.getElementById('capinfo').textContent = capRecords.length + ' records' + (capPaused ? ' (paused)' : '');
+}}
+async function capTick() {{
+  if (document.getElementById('pane-cap').style.display === 'none') return;
+  if (capPaused) return;
+  try {{
+    const r = await fetch('/api/all');
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j.n > capRecords.length) {{
+      capRecords = j.lines.slice();
+      renderCap();
+    }} else if (j.n < capRecords.length) {{
+      capRecords = j.lines.slice();  // device reset: adopt new buffer
+      renderCap();
+    }}
+  }} catch (e) {{}}
+}}
+setInterval(capTick, 1500);
 
 setInterval(refresh, 1000);
 setInterval(log, 1500);
@@ -506,8 +773,8 @@ fn state_json(state: &Arc<Mutex<PanelState>>) -> String {
         }
         let (band, tech, _cls) = band_label(*mhz);
         bands.push_str(&format!(
-            "{{\"mhz\":{mhz},\"band\":\"{band}\",\"tech\":\"{tech}\",\"rssi\":{},\"agc\":{},\"q\":{},\"hits\":{},\"n2\":{}}},",
-            b.rssi, b.agc, b.quality, b.hits, b.n_id2
+            "{{\"mhz\":{mhz},\"band\":\"{band}\",\"tech\":\"{tech}\",\"rssi\":{},\"agc\":{},\"q\":{},\"hits\":{},\"n2\":{},\"sync\":{},\"live\":{}}},",
+            b.rssi, b.agc, b.quality, b.hits, b.n_id2, b.sync, b.live
         ));
     }
     // Include configured-but-never-seen frequencies as idle rows.
@@ -604,6 +871,7 @@ pub fn run(port: String) -> std::io::Result<()> {
         alerts: 0,
         ticks: 0,
         tx_audit: 0,
+        iq: None,
     }));
     let (tx, rx): (Sender<String>, Receiver<String>) = channel();
 
@@ -632,28 +900,43 @@ pub fn run(port: String) -> std::io::Result<()> {
                         s.ticks = t as u64;
                     }
                 }
-                // pss: {"t":N,"k":"pss","mhz":M,"q":Q,"n2":X,"off":O,"rssi":R,"agc":A}
+                // pss: {"t":N,"k":"pss","mhz":M,"q":Q,"n2":X,"off":O,"rssi":R,"agc":A,"sync":S,"live":L}
                 if line.contains("\"k\":\"pss\"") {
                     let mhz = json_num(&line, "mhz");
                     let q = json_num(&line, "q");
                     let rssi = json_num(&line, "rssi").unwrap_or(0).max(0) as u32;
                     let agc = json_num(&line, "agc").unwrap_or(0).max(0) as u32;
+                    let sync = line.contains("\"sync\":true");
+                    let live = line.contains("\"live\":true");
                     let n2 = json_num(&line, "n2");
                     if let Some(m) = mhz {
                         let e = s.bands.entry(m as u32).or_default();
                         if let Some(qv) = q {
                             e.quality = qv as u32;
-                            if qv > 10 {
+                            if sync {
                                 e.hits += 1;
                             }
                         }
                         e.rssi = rssi;
                         e.agc = agc;
+                        e.sync = sync;
+                        e.live = live;
                         if let Some(n) = n2 {
                             e.n_id2 = n as u32;
                         }
                         if let Some(t) = json_num(&line, "t") {
                             e.last_seen = t as u64;
+                        }
+                    }
+                }
+                // iq: {"k":"iq","mhz":M,"t":T,"n":512,"hex":"..."} — scope view.
+                if line.contains("\"k\":\"iq\"") {
+                    let mhz = json_num(&line, "mhz").unwrap_or(0) as u32;
+                    let t = json_num(&line, "t").unwrap_or(0) as u32;
+                    if let Some(hstart) = line.find("\"hex\":\"") {
+                        let rest = &line[hstart + 7..];
+                        if let Some(hend) = rest.find('"') {
+                            s.iq = Some((mhz, t, rest[..hend].to_string()));
                         }
                     }
                 }
@@ -703,7 +986,45 @@ pub fn run(port: String) -> std::io::Result<()> {
         let (status, body, ctype) = match path.as_str() {
             "/" => ("200 OK", dashboard(&state), "text/html"),
             "/api/state" => ("200 OK", state_json(&state), "application/json"),
+            "/api/iq" => {
+                // Ask the device for a fresh IQ dump; the reader thread will
+                // ingest the "iq" record and a subsequent poll serves it.
+                if let Some(w) = writer_slot.lock().unwrap().as_ref() {
+                    if let Ok(mut w) = w.lock() {
+                        let _ = w.write_all(b"DUMPIQ\n").and_then(|_| w.flush());
+                    }
+                }
+                // Serve the latest stored capture (may be one poll behind).
+                let s = state.lock().unwrap();
+                match &s.iq {
+                    Some((mhz, t, hex)) => (
+                        "200 OK",
+                        format!("{{\"mhz\":{mhz},\"t\":{t},\"hex\":\"{hex}\"}}"),
+                        "application/json",
+                    ),
+                    None => ("200 OK", "{}".to_string(), "application/json"),
+                }
+            }
             "/api/stream" => ("200 OK", log_html(&state), "text/html"),
+            "/api/all" => {
+                let s = state.lock().unwrap();
+                let lines: Vec<String> = s
+                    .lines
+                    .iter()
+                    .filter(|l| !l.contains("\"k\":\"dbg\""))
+                    .cloned()
+                    .collect();
+                let body = format!(
+                    "{{\"n\":{},\"lines\":[{}]}}",
+                    lines.len(),
+                    lines
+                        .iter()
+                        .map(|l| format!("{l:?}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                ("200 OK", body, "application/json")
+            }
             p if p.starts_with("/api/scan?hz=") => {
                 // Percent-decode the query value (browsers send
                 // encodeURIComponent output: commas arrive as %2C).
