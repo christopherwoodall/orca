@@ -74,7 +74,7 @@ monitor: ## Attach a raw serial console to the device (Ctrl-C to exit)
 # --------------------------------------------------------------- serve ----
 
 serve: build-host ## Run the web dashboard (LAN-served; PANEL_BIND env overrides)
-	@cd panel && PANEL_BIND=$(BIND) ./target/debug/rayhunter-panel $(SERIAL_PORT)
+	@PANEL_BIND=$(BIND) ./target/debug/rayhunter-panel $(SERIAL_PORT)
 
 # ------------------------------------------------------------ quality ----
 

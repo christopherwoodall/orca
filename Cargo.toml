@@ -4,6 +4,7 @@ members = [
     "crates/rayhunter-core",
     "crates/dsp-phy",
     "crates/sim-harness",
+    "panel",
 ]
 
 # firmware/ is NOT a workspace member: it targets esp32s3 with its own toolchain

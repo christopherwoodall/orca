@@ -5,8 +5,6 @@ edition = "2021"
 license = "MIT"
 description = "Local web control panel for the esp32-rayhunter ESP32-S3 monitor: live telemetry dashboard + RX-only band configuration."
 
-[workspace]
-
 [[bin]]
 name = "rayhunter-panel"
 path = "src/main.rs"

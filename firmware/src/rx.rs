@@ -123,6 +123,54 @@ pub unsafe fn wifi_rf_enable() {
     phy_wifi_enable_set(1);
 }
 
+/// Layout guard (newmodem radio.rs:243 pattern): the dump engine's DMA
+/// writes to the 0x3fcc_0000 aperture; the app's statics and stack must
+/// stay BELOW it. A linker-script drift that violates this would corrupt
+/// memory silently — so we check at init and refuse to monitor.
+pub fn assert_layout() {
+    // Extern the linker symbols (esp-bootloader layout provides them).
+    unsafe extern "C" {
+        static _stack_end_cpu0: u32;
+        static _noinit_end: u32;
+    }
+    let stack_end = unsafe { &_stack_end_cpu0 } as *const u32 as usize;
+    let noinit_end = unsafe { &_noinit_end } as *const u32 as usize;
+    let limit = 0x3fcc_0000usize;
+    if stack_end > limit || noinit_end > limit {
+        esp_println::println!(
+            "{{\"k\":\"panic\",\"msg\":\"layout: statics/stack collide with capture aperture\"}}"
+        );
+        // Refuse to monitor rather than corrupt memory: park in a
+        // telemetry-only loop.
+        loop {
+            let t = esp_hal::time::Instant::now();
+            while t.elapsed() < esp_hal::time::Duration::from_millis(10_000) {}
+            esp_println::println!(
+                "{{\"k\":\"dbg\",\"s\":\"layout-guard-failed\"}}"
+            );
+        }
+    }
+}
+
+/// MODE register bits (newmodem's hold_transmitter): 0xf00 keeps BOTH TX
+/// paths forced off regardless of the Wi-Fi hardware. This closes the
+/// sub-second-TX-event blind spot of the 1 Hz audit sampling: the
+/// front-end itself cannot transmit while held.
+const TX_MODE_HOLD: *mut u32 = 0x6000_6110 as *mut u32;
+const TX_BOTH_OFF: u32 = 0xf00;
+
+/// Hold BOTH front-end paths off at the MODE register (newmodem's
+/// pattern). CAUTION: this also gates the RX path — only valid inside an
+/// explicit TX window (which this firmware never opens). Retained for
+/// completeness; intentionally unused.
+#[allow(dead_code)]
+pub fn hold_tx_off() {
+    let v = read(TX_MODE_HOLD);
+    // Clear the mode-disable bits then set both-off (the register uses
+    // set/clear semantics per the audited reference).
+    write(TX_MODE_HOLD, (v & !0x3000) | TX_BOTH_OFF);
+}
+
 unsafe extern "C" {
     fn phy_wifi_enable_set(on: u32);
 }

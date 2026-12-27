@@ -19,14 +19,18 @@ pub struct Telemetry {
 /// Per-band live state (latest wins; hits accumulate).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BandState {
-    pub rssi: u32,        // 0..1000 relative post-AGC power (per-mille FS)
-    pub agc: u32,         // AGC gain index (higher = weaker signal)
-    pub quality: u32,     // PSS correlation peak/mean
-    pub hits: u32,        // sustained-sync detections
-    pub n_id2: u32,       // last PSS root (0..2) when synced
-    pub last_seen: u64,   // telemetry tick
-    pub sync: bool,       // PSS correlation above detection threshold
-    pub live: bool,       // DMA ring advanced this cycle (capture healthy)
+    pub rssi: u32,      // 0..1000 relative post-AGC power (per-mille FS)
+    pub agc: u32,       // AGC gain index (higher = weaker signal)
+    pub quality: u32,   // PSS correlation peak/mean
+    pub hits: u32,      // sustained-sync detections
+    pub n_id2: u32,     // last PSS root (0..2) when synced
+    pub last_seen: u64, // telemetry tick
+    pub sync: bool,     // PSS correlation above detection threshold
+    pub live: bool,     // DMA ring advanced this cycle (capture healthy)
+    /// Sustained sync: consecutive high-q hits at the SAME root+offset
+    /// (a real cell repeats; noise doesn't). Used for CELL DETECTED.
+    pub streak: u32,
+    pub last_sig: (u32, usize), // (root n2, offset) of last above-threshold hit
 }
 
 /// Shared state: latest telemetry lines + current config.
@@ -35,7 +39,7 @@ pub struct PanelState {
     pub scan_hz: Vec<u32>,
     pub port: String,
     /// Serial writer for pushing commands to the device.
-    pub writer: Option<std::sync::Arc<Mutex<Box<dyn std::io::Write + Send>>>>,
+    pub writer: Option<SerialWriter>,
     /// Live per-frequency state.
     pub bands: std::collections::BTreeMap<u32, BandState>,
     /// Highest alert severity seen (0 none … 3 high).
@@ -70,10 +74,16 @@ pub fn validate_freq(mhz: u32) -> Result<(), String> {
 /// Returns (band, duplexing). RAT (LTE vs 5G NR) is deliberately NOT
 /// claimed: it can only be confirmed by decoding the sync signal, which
 /// the scan loop doesn't do yet. Duplex mode IS deterministic per band.
+#[allow(clippy::match_overlapping_arm)]
 fn band_label(mhz: u32) -> (&'static str, &'static str, &'static str) {
+    // NOTE: overlapping DL ranges are resolved by match ORDER — B7's
+    // 2620–2690 must come BEFORE B41's 2496–2690 or every B7 frequency
+    // is labeled B41 (the audit's shadowing bug). The overlap is
+    // real spectrum reality (the bands share spectrum); order is the
+    // documented precedence.
     match mhz {
-        2496..=2690 => ("B41/n41", "TDD", "b41"),
         2620..=2690 => ("B7/n7", "FDD", "b7"),
+        2496..=2690 => ("B41/n41", "TDD", "b41"),
         2350..=2360 => ("B40/n40", "TDD", "b40"),
         1930..=1990 => ("B2/n2", "FDD", "b2"),
         1805..=1880 => ("B3/n3", "FDD", "b3"),
@@ -87,11 +97,7 @@ fn band_label(mhz: u32) -> (&'static str, &'static str, &'static str) {
 /// Manual byte-level reads with line assembly (serialport's SerialStream
 /// doesn't support buffered read_line reliably). Also captures the write
 /// half for the command channel.
-fn reader_thread(
-    port: String,
-    tx: Sender<String>,
-    writer_slot: Arc<Mutex<Option<Arc<Mutex<Box<dyn Write + Send>>>>>>,
-) {
+fn reader_thread(port: String, tx: Sender<String>, writer_slot: WriterSlot) {
     loop {
         if let Ok(serial) = serialport::new(&port, 115_200)
             .timeout(std::time::Duration::from_millis(50))
@@ -99,16 +105,14 @@ fn reader_thread(
         {
             // macOS serial ports are exclusive: open ONE handle and share
             // it for both read and write (Arc<Mutex<TTYPort>>).
-            let shared: Arc<Mutex<serialport::TTYPort>> =
-                Arc::new(Mutex::new(serial));
+            let shared: Arc<Mutex<serialport::TTYPort>> = Arc::new(Mutex::new(serial));
             {
                 // Expose a writing view into the slot.
                 let wv = ArcHandle {
                     inner: Arc::clone(&shared) as Arc<Mutex<dyn Write2>>,
                 };
-                *writer_slot.lock().unwrap() = Some(Arc::new(Mutex::new(
-                    Box::new(wv) as Box<dyn Write + Send>,
-                )));
+                *writer_slot.lock().unwrap() =
+                    Some(Arc::new(Mutex::new(Box::new(wv) as Box<dyn Write + Send>)));
             }
             let mut line = Vec::new();
             let mut byte = [0u8; 1];
@@ -146,6 +150,11 @@ fn reader_thread(
     }
 }
 
+/// Shared serial-writer handle chain (the reader thread owns the port;
+/// the HTTP handlers borrow a writer view).
+pub type SerialWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+pub type WriterSlot = Arc<Mutex<Option<SerialWriter>>>;
+
 /// Type-erased shared serial handle for the writer slot.
 struct ArcHandle {
     inner: Arc<Mutex<dyn Write2>>,
@@ -176,26 +185,6 @@ impl Write for ArcHandle {
         let mut inner = self.inner.lock().unwrap();
         inner.flush2()
     }
-}
-
-/// Five-segment signal-strength bars (like a phone) from RSSI 0..1000.
-/// Thresholds tuned so thermal noise reads 0-1 bars, a real cell 3-5.
-fn bars_html(rssi: u32) -> String {
-    let level = match rssi {
-        0..=59 => 0,
-        60..=149 => 1,
-        150..=299 => 2,
-        300..=549 => 3,
-        550..=799 => 4,
-        _ => 5,
-    };
-    let mut s = String::from("<span class='bars'>");
-    for seg in 1..=5u32 {
-        let on = if seg <= level { " on" } else { "" };
-        s.push_str(&format!("<i class='sg{on}'></i>"));
-    }
-    s.push_str("</span>");
-    s
 }
 
 /// Dashboard page (server-rendered shell; live data via /api/state).
@@ -487,15 +476,16 @@ const fmt = n => (n==null?'–':n);
 let scanlist = [];
 
 function bandRow(b) {{
-  const det = b.hits > 0;
-  const st = det ? ['CELL DETECTED','ok'] : (b.rssi > 0 ? ['RECEIVING','rx'] : ['listening','idle']);
+  // Sustained sync = 3+ consecutive hits at the same root+offset.
+  const det = (b.streak || 0) >= 3;
+  const st = det ? ['CELL DETECTED','ok'] : (b.live ? ['RECEIVING','rx'] : ['listening','idle']);
   // Signal bars from measured RF power (per-mille of ADC full-scale,
   // DC-corrected, hardware AGC). Uncalibrated relative indicator:
   // observed live range on this hardware is ~10 (noise floor) to ~250
   // (strong nearby transmitter), so thresholds span that window.
   // Stronger signal = more bars.
   let level;
-  if (b.hits > 0) level = 5;
+  if ((b.streak || 0) >= 3) level = 5;
   else if (b.rssi >= 180) level = 5;
   else if (b.rssi >= 90) level = 4;
   else if (b.rssi >= 45) level = 3;
@@ -641,6 +631,9 @@ let peakHold = new Float64Array(BINS);
 async function scope() {{
   if (document.getElementById('pane-scope').style.display === 'none') return;
   try {{
+    // Ask for a fresh capture, then read it (the record lands one poll
+    // later via the reader thread).
+    fetch('/api/iq/refresh').catch(() => {{}});
     const r = await fetch('/api/iq');
     if (!r.ok) return;
     const j = await r.json();
@@ -932,6 +925,26 @@ refresh(); log();
     )
 }
 
+/// JSON string escaping (the subset that matters for our telemetry lines:
+/// quotes, backslash, and control chars).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -994,8 +1007,8 @@ fn state_json(state: &Arc<Mutex<PanelState>>) -> String {
         }
         let (band, tech, _cls) = band_label(*mhz);
         bands.push_str(&format!(
-            "{{\"mhz\":{mhz},\"band\":\"{band}\",\"tech\":\"{tech}\",\"rssi\":{},\"agc\":{},\"q\":{},\"hits\":{},\"n2\":{},\"sync\":{},\"live\":{}}},",
-            b.rssi, b.agc, b.quality, b.hits, b.n_id2, b.sync, b.live
+            "{{\"mhz\":{mhz},\"band\":\"{band}\",\"tech\":\"{tech}\",\"rssi\":{},\"agc\":{},\"q\":{},\"hits\":{},\"n2\":{},\"sync\":{},\"live\":{},\"streak\":{}}},",
+            b.rssi, b.agc, b.quality, b.hits, b.n_id2, b.sync, b.live, b.streak
         ));
     }
     // Include configured-but-never-seen frequencies as idle rows.
@@ -1097,8 +1110,7 @@ pub fn run(port: String) -> std::io::Result<()> {
     let (tx, rx): (Sender<String>, Receiver<String>) = channel();
 
     // Serial reader.
-    let writer_slot: Arc<Mutex<Option<Arc<Mutex<Box<dyn Write + Send>>>>>> =
-        Arc::new(Mutex::new(None));
+    let writer_slot: WriterSlot = Arc::new(Mutex::new(None));
     {
         let port = port.clone();
         let writer_slot = Arc::clone(&writer_slot);
@@ -1142,6 +1154,22 @@ pub fn run(port: String) -> std::io::Result<()> {
                         e.agc = agc;
                         e.sync = sync;
                         e.live = live;
+                        // Sustained-sync tracker: a hit counts only if it
+                        // repeats at the same root+offset; resets otherwise.
+                        if sync {
+                            let sig = (
+                                n2.unwrap_or(0) as u32,
+                                json_num(&line, "off").unwrap_or(0) as usize,
+                            );
+                            if e.last_sig == sig {
+                                e.streak += 1;
+                            } else {
+                                e.streak = 1;
+                                e.last_sig = sig;
+                            }
+                        } else {
+                            e.streak = 0;
+                        }
                         if let Some(n) = n2 {
                             e.n_id2 = n as u32;
                         }
@@ -1170,13 +1198,9 @@ pub fn run(port: String) -> std::io::Result<()> {
                 // alert: {"t":N,"k":"alert","a":"...","s":"High"}
                 if line.contains("\"k\":\"alert\"") {
                     s.alerts += 1;
-                    let sev = if line.contains("\"High\"") {
-                        3
-                    } else if line.contains("\"Medium\"") {
-                        2
-                    } else {
-                        1
-                    };
+                    // Numeric severity field (machine-stable); fall back
+                    // to 1 if absent.
+                    let sev = json_num(&line, "sv").unwrap_or(1).clamp(0, 3) as u8;
                     if sev > s.max_alert_severity {
                         s.max_alert_severity = sev;
                     }
@@ -1198,24 +1222,14 @@ pub fn run(port: String) -> std::io::Result<()> {
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).unwrap_or(0);
         let req = String::from_utf8_lossy(&buf[..n]).to_string();
-        let path = req
-            .split(' ')
-            .nth(1)
-            .unwrap_or("/")
-            .to_string();
+        let path = req.split(' ').nth(1).unwrap_or("/").to_string();
 
         let (status, body, ctype) = match path.as_str() {
             "/" => ("200 OK", dashboard(&state), "text/html"),
             "/api/state" => ("200 OK", state_json(&state), "application/json"),
             "/api/iq" => {
-                // Ask the device for a fresh IQ dump; the reader thread will
-                // ingest the "iq" record and a subsequent poll serves it.
-                if let Some(w) = writer_slot.lock().unwrap().as_ref() {
-                    if let Ok(mut w) = w.lock() {
-                        let _ = w.write_all(b"DUMPIQ\n").and_then(|_| w.flush());
-                    }
-                }
-                // Serve the latest stored capture (may be one poll behind).
+                // Serve the latest stored capture only (pure GET, no side
+                // effects — the device poke lives at /api/iq/refresh).
                 let s = state.lock().unwrap();
                 match &s.iq {
                     Some((mhz, t, hex)) => (
@@ -1225,6 +1239,17 @@ pub fn run(port: String) -> std::io::Result<()> {
                     ),
                     None => ("200 OK", "{}".to_string(), "application/json"),
                 }
+            }
+            "/api/iq/refresh" => {
+                // Explicit refresh: ask the device for a fresh IQ dump;
+                // the reader thread ingests the record and the next
+                // /api/iq poll serves it.
+                if let Some(w) = writer_slot.lock().unwrap().as_ref() {
+                    if let Ok(mut w) = w.lock() {
+                        let _ = w.write_all(b"DUMPIQ\n").and_then(|_| w.flush());
+                    }
+                }
+                ("200 OK", "ok".to_string(), "text/plain")
             }
             "/api/stream" => ("200 OK", log_html(&state), "text/html"),
             "/api/all" => {
@@ -1240,7 +1265,7 @@ pub fn run(port: String) -> std::io::Result<()> {
                     lines.len(),
                     lines
                         .iter()
-                        .map(|l| format!("{l:?}"))
+                        .map(|l| format!("\"{}\"", json_escape(l)))
                         .collect::<Vec<_>>()
                         .join(",")
                 );
@@ -1271,9 +1296,7 @@ pub fn run(port: String) -> std::io::Result<()> {
                             }
                         }
                         if let Some(e) = bad {
-                            let resp = format!(
-                                "HTTP/1.1 400 Bad Request\r\n\r\n{e}"
-                            );
+                            let resp = format!("HTTP/1.1 400 Bad Request\r\n\r\n{e}");
                             let _ = stream.write_all(resp.as_bytes());
                             continue;
                         }
@@ -1290,10 +1313,8 @@ pub fn run(port: String) -> std::io::Result<()> {
                         let mut pushed = false;
                         if let Some(w) = writer_slot.lock().unwrap().as_ref() {
                             if let Ok(mut w) = w.lock() {
-                                pushed = w
-                                    .write_all(cmd.as_bytes())
-                                    .and_then(|_| w.flush())
-                                    .is_ok();
+                                pushed =
+                                    w.write_all(cmd.as_bytes()).and_then(|_| w.flush()).is_ok();
                             }
                         }
                         s.scan_hz = hz;
