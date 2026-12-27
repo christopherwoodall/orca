@@ -20,6 +20,10 @@ extern "C" {
     fn set_chanfreq(mhz: i32, bandwidth: i32);
     fn set_rf_freq_offset(a: i32, mhz: i32, khz: i32);
     fn stop_tx_tone(a: i32);
+    // ROM I2C master register access (same family esp-sdr uses for its LO
+    // divider select; block 0x65 host 1 reg 0 bit 4 = 6/5 divider on S3).
+    fn rom_chip_i2c_readReg(block: u32, host: u32, reg: u32) -> u32;
+    fn rom_chip_i2c_writeReg(block: u32, host: u32, reg: u32, val: u32);
 }
 
 /// esp-phy's bindgen exports we need for direct init.
@@ -62,6 +66,40 @@ pub fn resolve(target_mhz: u32) -> Option<LoDivider> {
     }
 }
 
+/// LO plan for the requested receive frequency, mirroring esp-sdr's
+/// `rx_lo_plan` (clean-room from the documented behavior): 1842..2209 MHz
+/// is received by tuning the PLL to 1.2× the target (into the well-calibrated
+/// 2210..2651 envelope) and selecting the 6/5 LO divider afterwards.
+/// Returns (pll_mhz, offset_khz).
+pub fn lo_plan(target_mhz: u32) -> (u32, i32) {
+    match resolve(target_mhz) {
+        Some(LoDivider::Alt56) => {
+            let khz = target_mhz * 1200;
+            (khz / 1000, (khz % 1000) as i32)
+        }
+        _ => (target_mhz, 0),
+    }
+}
+
+/// Select normal vs 6/5 LO divider (esp-sdr `rx_lo_select`, S3 register
+/// block 0x65 / host 1 / reg 0 / bit 4). Returns true if the divider
+/// state changed.
+fn lo_select(alternate: bool) -> bool {
+    // SAFETY: ROM I2C accessor, single-core use after PHY init.
+    unsafe {
+        const BLOCK: u32 = 0x65;
+        const HOST: u32 = 1;
+        const REG: u32 = 0;
+        const MASK: u32 = 0x10;
+        let old = rom_chip_i2c_readReg(BLOCK, HOST, REG);
+        let value = (old & !MASK) | if alternate { MASK } else { 0 };
+        if value != old {
+            rom_chip_i2c_writeReg(BLOCK, HOST, REG, value);
+        }
+        value != old
+    }
+}
+
 /// Tuning result for telemetry.
 pub enum TuneResult {
     Ok { mhz: u32, divider: LoDivider },
@@ -76,11 +114,16 @@ pub unsafe fn tune(target_mhz: u32) -> TuneResult {
     let Some(divider) = resolve(target_mhz) else {
         return TuneResult::OutOfRange { requested: target_mhz };
     };
+    let (pll_mhz, offset_khz) = lo_plan(target_mhz);
     // 1. Calibrate on a known Wi-Fi channel first (always channel 1).
     set_chanfreq(2412, 0);
-    // 2. Program the target frequency (MHz grid).
-    set_rf_freq_offset(0, target_mhz as i32, 0);
+    // 2. Program the PLL (MHz + kHz grid; Alt56 targets the 1.2× envelope).
+    set_rf_freq_offset(0, pll_mhz as i32, offset_khz);
     // 3. Ensure no TX tone is running (RX-only discipline).
     stop_tx_tone(1);
+    // 4. Select the LO divider LAST, after RX setup (esp-sdr ordering:
+    //    keep vendor calibration in normal mode, switch divider only after
+    //    the rest of the RX path is configured).
+    lo_select(divider == LoDivider::Alt56);
     TuneResult::Ok { mhz: target_mhz, divider }
 }

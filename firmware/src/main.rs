@@ -91,6 +91,10 @@ fn main() -> ! {
         rx::rom::transmitter_off();
         rx::rom::receiver(true);
         rx::rom::receive_clock(true);
+        // Continuous circular capture across both banks: the ring never
+        // needs re-arming (the one-shot DONE path latches after one
+        // capture).
+        rx::ring_start(rx::Rate::Msps16);
         esp_println::println!("{{\"k\":\"dbg\",\"s\":\"rom-config-done\"}}");
     }
 
@@ -106,12 +110,34 @@ fn main() -> ! {
         uart_cmd::poll();
 
         // Tune to the current scan frequency (RX-only; refuses OOR).
+        // Remember the tuned frequency so the pss record is attributed to
+        // the band we ACTUALLY captured on (scan_idx advances past it).
+        let mut tuned_mhz: u32 = 0;
         if monitoring {
             let (scan_hz, scan_len) = uart_cmd::scan();
             let target = scan_hz[scan_idx % scan_len];
             match unsafe { crate::tune::tune(target) } {
                 crate::tune::TuneResult::Ok { mhz, .. } => {
+                    tuned_mhz = mhz;
                     scan_idx = (scan_idx + 1) % scan_len;
+                    // Re-run the ROM RX-path config after EVERY tune (the
+                    // reference receivers do this in their tune(): the
+                    // channel/Frequency programming resets the RX pipeline,
+                    // and without it the dump engine freezes on its last
+                    // capture — every later snapshot replays stale data).
+                    rx::rom::work_mode();
+                    rx::rom::transmitter_off();
+                    rx::rom::receiver(true);
+                    rx::rom::receive_clock(true);
+                    // Hold a FIXED manual gain after every tune (the AGC
+                    // re-normalizes post-AGC power to a constant, which
+                    // hides signal strength). With gain pinned, the
+                    // DC-corrected power we measure IS signal-dependent.
+                    rx::set_gain(rx::MANUAL_GAIN_INDEX);
+                    // Settle time after retune (newmodem uses 3 ms; the RX
+                    // pipeline needs it before captures are valid).
+                    let settle = esp_hal::time::Instant::now();
+                    while settle.elapsed() < esp_hal::time::Duration::from_millis(3) {}
                     esp_println::println!(
                         "{{\"t\":{},\"k\":\"tune\",\"mhz\":{}}}",
                         tick,
@@ -136,35 +162,79 @@ fn main() -> ! {
 
         let audit = rx::tx_audit();
         if monitoring {
-            // Snapshot + PSS scan cycle.
+            // Snapshot via the CONTINUOUS ring: the dump engine runs in
+            // circular mode across both banks and never needs re-arming
+            // (the one-shot trigger path latches DONE after the first
+            // capture and freezes; the ring keeps streaming). Read the
+            // current write position, then copy the most recent window.
             const SNAP: usize = 512;
             let mut words = [0u32; SNAP];
-            rx::snapshot_start(0, words.len(), rx::Rate::Msps16);
-            // Bounded poll for the done bit (no infinite loops in the
-            // capture path; ~20 ms max per the audited engine timing).
-            let mut spins = 0u32;
-            while !rx::snapshot_done() && spins < 5_000_000 {
-                spins += 1;
-            }
-            if rx::snapshot_done() {
-                rx::read_bank(0, words.len(), &mut words);
-                // Unpack + feed the sync detector.
-                let mut samples =
-                    [dsp_phy::iq::Sample::ZERO; SNAP];
-                for (k, &w) in words.iter().enumerate() {
-                    samples[k] = dsp_phy::iq::unpack_word(w);
+            {
+                let end = rx::ring_pos();
+                let start = end + (2 * rx::BANK_WORDS) - SNAP;
+                for k in 0..SNAP {
+                    let idx = (start + k) % (2 * rx::BANK_WORDS);
+                    let addr = if idx < rx::BANK_WORDS {
+                        rx::BANK0
+                    } else {
+                        rx::BANK1
+                    };
+                    words[k] = unsafe { addr.add(idx % rx::BANK_WORDS).read_volatile() };
                 }
+            }
+            {
+                let mut distinct = 1u32;
+                for k in 1..words.len() {
+                    if words[k] != words[0] {
+                        distinct += 1;
+                    }
+                }
+                esp_println::println!(
+                    "{{\"t\":{},\"k\":\"dbg\",\"s\":\"cap\",\"d\":{},\"pos\":{},\"w0\":{:#x},\"w1\":{:#x}}}",
+                    tick,
+                    distinct,
+                    rx::ring_pos(),
+                    words[0],
+                    words[1]
+                );
+            }
+            // Unpack + feed the sync detector.
+            let mut samples = [dsp_phy::iq::Sample::ZERO; SNAP];
+            for (k, &w) in words.iter().enumerate() {
+                samples[k] = dsp_phy::iq::unpack_word(w);
+            }
                 let (n_id2, off, peak, mean) = pss_search(&samples);
                 let quality = if mean > 0 { peak / mean } else { 0 };
+                // DC-corrected mean absolute magnitude: a real RF-power proxy
+                // (0..~32767 per component) that varies with signal strength.
+                // The dump engine's raw words carry a large DC offset; remove
+                // the per-component mean first or every band reads identical.
+                // Scaled to 0..1000 for the host UI (per-mille of full-scale
+                // — NOT dBm; documented as a relative indicator).
+                let n = samples.len() as i64;
+                let sum_i: i64 = samples.iter().map(|s| s.i as i64).sum();
+                let sum_q: i64 = samples.iter().map(|s| s.q as i64).sum();
+                let (dc_i, dc_q) = (sum_i / n, sum_q / n);
+                let mag_sum: u64 = samples
+                    .iter()
+                    .map(|s| {
+                        let ai = (s.i as i64 - dc_i).abs();
+                        let aq = (s.q as i64 - dc_q).abs();
+                        ((ai + aq) / 2) as u64
+                    })
+                    .sum();
+                let rssi = (mag_sum / samples.len() as u64 / 33) as u32;
                 // Always report the measurement, not just hits: the host
                 // UI shows per-frequency signal state honestly.
                 esp_println::println!(
-                    "{{\"t\":{},\"k\":\"pss\",\"mhz\":{},\"q\":{},\"n2\":{},\"off\":{}}}",
+                    "{{\"t\":{},\"k\":\"pss\",\"mhz\":{},\"q\":{},\"n2\":{},\"off\":{},\"rssi\":{},\"agc\":{}}}",
                     tick,
-                    uart_cmd::scan().0[scan_idx.saturating_sub(1) % uart_cmd::scan().1],
+                    tuned_mhz,
                     quality,
                     n_id2,
-                    off
+                    off,
+                    rssi,
+                    rx::agc_index()
                 );
                 if quality > 10 {
                     // Cell found: derive PCI from PSS (SSS pending) and
@@ -204,7 +274,6 @@ fn main() -> ! {
                         quality
                     );
                 }
-            }
             esp_println::println!(
                 "{{\"t\":{},\"k\":\"stat\",\"mon\":true,\"txaudit\":{}}}",
                 tick,

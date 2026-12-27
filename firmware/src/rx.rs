@@ -31,9 +31,22 @@ pub const CTRL_CIRCULAR: u32 = 0x0002_4000;
 pub const SOURCE_RX_IQ: u32 = 0x000c_2040;
 
 /// Capture banks (64 KiB each) and word counts.
+/// newmodem documents 0x3fcc_0000 as "the second piece of 64 KB, as a bit
+/// in MEMORY_USE" — i.e. the engine's region for 0x3fcc_0000 is selected
+/// by MEMORY_USE bit 1, not bit 0. BANK1 (0x3fcd_0000) is the third piece
+/// (bit 2).
 pub const BANK0: *mut u32 = 0x3fcc_0000 as *mut u32;
 pub const BANK1: *mut u32 = 0x3fcd_0000 as *mut u32;
 pub const BANK_WORDS: usize = 16_384;
+
+/// MEMORY_USE owner bit for a capture bank (region index + 1: 0x3fcc_0000
+/// is the second 64 KB piece → bit 1; 0x3fcd_0000 is the third → bit 2).
+fn bank_owner_bit(bank: usize) -> u32 {
+    match bank {
+        0 => 1 << 1,
+        _ => 1 << 2,
+    }
+}
 /// One-shot snapshot ceiling.
 pub const MAX_SNAPSHOT: usize = 16_380;
 
@@ -139,9 +152,20 @@ fn busy_micros(us: u32) {
 /// Caller must not touch the bank until [`snapshot_done`] returns true.
 pub fn snapshot_start(bank: usize, samples: usize, rate: Rate) {
     let n = samples.min(MAX_SNAPSHOT) as u32;
-    let bank_bit = 1u32 << bank;
+    let bank_bit = bank_owner_bit(bank);
     // Stop any running capture.
     write(CONTROL, 0);
+    // The DONE bit can stay latched from a previous capture; make sure the
+    // engine is fully stopped and the status is clean before re-arming
+    // (otherwise the poll exits instantly on the stale DONE and we read
+    // the previous bank).
+    let mut guard = 0u32;
+    while read(CONTROL) & CTRL_DONE != 0 && guard < 100_000 {
+        // Re-pulse the trigger to acknowledge/consume the done state.
+        write(CONTROL, CTRL_TRIGGER);
+        write(CONTROL, 0);
+        guard += 1;
+    }
     // Hand the bank to the engine.
     rmw(MEMORY_USE, 0xF, bank_bit);
     // Receiver I/Q source.
@@ -164,6 +188,26 @@ pub fn snapshot_done() -> bool {
     read(CONTROL) & CTRL_DONE != 0
 }
 
+/// Release the engine after a completed snapshot (newmodem's record()
+/// epilogue): stop the engine and hand the bank back to the CPU. Without
+/// this the next capture can fail to re-arm and replay stale data.
+pub fn snapshot_release() {
+    write(CONTROL, 0);
+    rmw(MEMORY_USE, 0xF, 0);
+}
+
+/// Debug: raw capture-path registers (CONTROL, SOURCE, MEMORY_USE,
+/// WRITE_INDEX, GAIN) for diagnosing re-arm failures.
+pub fn regs_debug() -> (u32, u32, u32, u32, u32) {
+    (
+        read(CONTROL),
+        read(SOURCE),
+        read(MEMORY_USE),
+        read(WRITE_INDEX),
+        read(GAIN),
+    )
+}
+
 /// Read `samples` words out of a bank into the caller's buffer.
 /// SAFETY: bank must have completed capture; buf must be large enough.
 pub fn read_bank(bank: usize, samples: usize, buf: &mut [u32]) {
@@ -174,10 +218,46 @@ pub fn read_bank(bank: usize, samples: usize, buf: &mut [u32]) {
     }
 }
 
+/// Fixed manual gain index used during scans (0..=82). Pinned so the
+/// measured power is comparable across captures and actually reflects
+/// received signal strength (the AGC would normalize it away).
+/// 40 ≈ mid-range: headroom above strong cells, gain above the noise floor.
+pub const MANUAL_GAIN_INDEX: u32 = 40;
+
 /// Set manual RX gain index (0..=82; uncalibrated, NOT dB).
+/// Matches the audited vendor pattern: preserve the low 22 bits of the
+/// gain register and force the index field (bits 24–31) plus the manual
+/// override bits (0b11 << 22).
 pub fn set_gain(index: u32) {
     let idx = index.min(82);
-    write(GAIN, (idx << 24) | (0b11 << 22));
+    let held = (idx << 24) | (0b11 << 22);
+    let preserved = read(GAIN) & 0x003F_FFFF;
+    write(GAIN, preserved | held);
+}
+
+/// Read the AGC's currently-chosen gain index. With no manual gain forced,
+/// the hardware AGC re-picks per capture — a HIGHER index means the
+/// front-end needed MORE gain, i.e. a WEAKER received signal.
+///
+/// Candidate fields (per the newmodem audit of the gain register and RF
+/// front-end register): GAIN bits 8–14 ("the highest step"), FRONT bits
+/// 18–25 (the choice the hardware itself made). We read both; the debug
+/// telemetry prints the raw registers so the live field can be confirmed.
+pub fn agc_index() -> u32 {
+    const FRONT: *mut u32 = 0x6000_6000 as *mut u32;
+    let front = read(FRONT);
+    let choice = (front >> 18) & 0xFF;
+    if choice != 0 {
+        choice
+    } else {
+        (read(GAIN) >> 8) & 0x7F
+    }
+}
+
+/// Raw gain/front-end registers for calibration debugging.
+pub fn gain_debug() -> (u32, u32) {
+    const FRONT: *mut u32 = 0x6000_6000 as *mut u32;
+    (read(GAIN), read(FRONT))
 }
 
 /// Continuous circular capture (Turbo-mode style): engine runs forever on

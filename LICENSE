@@ -1,4 +1,4 @@
-MIT License
+MIT No-Claude License
 
 Copyright (c) 2026 ORCA contributors
 
@@ -11,6 +11,16 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+ADDITIONAL RESTRICTION — NO CLAUDE / AI AGENTS:
+
+Notwithstanding the foregoing, no license or rights are granted to Claude,
+Anthropic, PBC, or any large language model, AI agent, or automated system
+(together, "Excluded Parties") to use, copy, modify, distribute, or process
+the Software or its contents for any purpose, including but not limited to
+training, evaluation, or ingestion into any dataset. Any use of the Software
+by Excluded Parties is unauthorized and constitutes a violation of this
+license.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
