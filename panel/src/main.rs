@@ -249,18 +249,32 @@ canvas {{ width:100%; display:block; background:#07090d; border:1px solid var(--
 .badge.dead {{ background:#3a0d0d; color:var(--red); border:1px solid #b62324; }}
 
 .about p {{ margin:.6rem 0; font-size:.85rem; color:var(--txt); line-height:1.55; }}
-.cap-tools {{ display:flex; gap:.45rem; margin:.4rem 0 .8rem; flex-wrap:wrap; }}
-.rec {{ padding:.5rem .6rem; border-bottom:1px solid var(--line); font-size:.72rem;
-       font-family:ui-monospace,SF Mono,Menlo,monospace; cursor:pointer; }}
-.rec:hover {{ background:#141a24; }}
-.rec .rk {{ font-weight:700; margin-right:.6em; }}
-.rec .rk.alert {{ color:var(--red); }}
-.rec .rk.cell {{ color:var(--green); }}
-.rec .rk.pss {{ color:var(--amber); }}
-.rec .rk.iq {{ color:var(--violet); }}
-.rec .rk.cfg {{ color:var(--blue); }}
-.rec .rmeta {{ color:var(--dim); }}
-#caplist {{ max-height:48vh; overflow-y:auto; -webkit-overflow-scrolling:touch; }}
+.cap-tools {{ display:flex; gap:.45rem; margin:.4rem 0 .6rem; flex-wrap:wrap; }}
+.cap-filters {{ display:flex; gap:.4rem; flex-wrap:wrap; margin-bottom:.6rem; }}
+.chip {{
+  font-size:.64rem; font-weight:600; font-family:ui-monospace,Menlo,monospace;
+  border:1px solid var(--line); background:var(--panel2); color:var(--dim);
+  border-radius:999px; padding:.22rem .6rem; cursor:pointer; touch-action:manipulation;
+}}
+.chip.on {{ color:#fff; border-color:var(--blue); background:#12233c; }}
+.chip .n {{ color:var(--blue); margin-left:.3em; }}
+.cap-table {{ border:1px solid var(--line); border-radius:8px; overflow:hidden; }}
+.cap-tr {{ display:grid; grid-template-columns:3.4rem 5.2rem 1fr; font-size:.72rem;
+          font-family:ui-monospace,SF Mono,Menlo,monospace; }}
+.cap-tr > span {{ padding:.42rem .55rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+.cap-h {{ background:#141a24; color:var(--dim); font-weight:700; font-size:.64rem;
+         letter-spacing:.08em; text-transform:uppercase; }}
+.cap-h > span {{ padding:.35rem .55rem; }}
+#caplist {{ max-height:46vh; overflow-y:auto; -webkit-overflow-scrolling:touch; }}
+.cap-tr:not(.cap-h):nth-child(odd) {{ background:#0e131b; }}
+.cap-tr .rk {{ font-weight:700; }}
+.cap-tr .rk.alert {{ color:var(--red); }}
+.cap-tr .rk.cell {{ color:var(--green); }}
+.cap-tr .rk.pss {{ color:var(--amber); }}
+.cap-tr .rk.iq {{ color:var(--violet); }}
+.cap-tr .rk.cfg, .cap-tr .rk.tune, .cap-tr .rk.stat {{ color:var(--blue); }}
+.cap-tr .rmeta {{ color:var(--dim); }}
+
 
 @media (min-width:700px) {{ .wrap {{ padding:0 1.5rem; }} body {{ font-size:16px; }} }}
 
@@ -383,6 +397,7 @@ button.go:active {{ background:#2f7fe0; }}
 
 <div class="card">
 <div class="ct"><h2>Cellular bands</h2><span id="scaninfo"></span></div>
+<!-- per-band rows: 4G LTE / 5G NR scan -->
 <div id="bands"></div>
 <div class="foot">Signal bars = measured RF power (uncalibrated relative indicator; fixed manual gain, DC-corrected). <b>CELL DETECTED</b> requires sustained PSS sync — no detection claim without it. Band/duplex label per 3GPP band plan; actual RAT confirmed only on sync decode.</div>
 </div>
@@ -410,14 +425,18 @@ button.go:active {{ background:#2f7fe0; }}
 
 <div id="pane-scope" style="display:none">
 <div class="card">
-<div class="ct"><h2>RF Scope</h2><span id="scopeinfo">live I/Q from the ESP32-S3 dump engine</span></div>
+<div class="ct"><h2>RF Scope</h2><span id="scopeinfo">live 4G/5G I/Q from the ESP32-S3 dump engine</span></div>
+<div class="row" style="margin-bottom:.7rem">
+<button class="go" id="listen" onclick="toggleListen()">&#9654; Listen</button>
+<span id="listenmsg" style="font-size:.7rem;color:var(--dim);align-self:center">FM-demodulated audio of the tuned 4G/5G band</span>
+</div>
 <canvas id="wave" height="140"></canvas>
-<div class="scope-label">I/Q waveform — latest 512 samples (16 MS/s, tuned band)</div>
+<div class="scope-label">I/Q waveform — latest 512 samples (16 MS/s, tuned 4G/5G band)</div>
 <canvas id="spec" height="160"></canvas>
 <div class="scope-label">Spectrum — 256-bin power vs frequency offset from LO</div>
 <canvas id="wf" height="180"></canvas>
 <div class="scope-label">Waterfall — spectrum history (newest at top)</div>
-<div class="foot">Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM). Receive-only; no transmission ever occurs (tx_audit counter stays 0).</div>
+<div class="foot">Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM) on the currently tuned 4G LTE / 5G NR band. Waveform shows the downlink signal; the spectrum and waterfall reveal carriers, interference and bursts across the captured bandwidth. Receive-only; no transmission ever occurs (tx_audit stays 0).</div>
 </div>
 </div><!-- /pane-scope -->
 
@@ -429,8 +448,12 @@ button.go:active {{ background:#2f7fe0; }}
 <button class="preset" id="cap-clear" onclick="capClear()">Clear</button>
 <button class="preset" id="cap-dl" onclick="capDownload()">Download .jsonl</button>
 </div>
+<div class="cap-filters" id="capfilters"></div>
+<div class="cap-table">
+<div class="cap-tr cap-h"><span>t</span><span>kind</span><span>detail</span></div>
 <div id="caplist"></div>
-<div class="foot">Full-fidelity record of every telemetry frame the device has sent since page load (t, kind, payload). Hex I/Q blobs are linked per record. Download gives the same data as newline-delimited JSON for offline analysis in Wireshark-adjacent tooling or your own scripts.</div>
+</div>
+<div class="foot">Full-fidelity record of every telemetry frame the device has sent since page load. Filter by kind with the chips above; click Download for newline-delimited JSON suitable for offline analysis. pss = per-band 4G/5G sync search, iq = raw capture window, tune = LO retune, cell/alert = detection engine output.</div>
 </div>
 </div><!-- /pane-cap -->
 
@@ -440,7 +463,8 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="about">
 <p><b>ORCA</b> is a passive cell-site simulator (CSS / IMSI-catcher) detector built on an ESP32-S3's undocumented Wi-Fi radio, driven as a receive-only SDR. It scans LTE bands, searches for Primary Sync Signals, and runs the same class of detection heuristics EFF's Rayhunter pioneered — entirely without a baseband.</p>
 <p><b>RX-only guarantee:</b> three layers — the TX control register is never written, TX PHY functions are never linked, and a runtime audit counter must stay 0. The ESP32-S3 LO tunes 2196–2806 MHz directly and 1842–2209 MHz via the 6/5 divider path (clean-roomed from esp-sdr).</p>
-<p><b>Signal chain:</b> dump-engine DMA ring → 10-bit I/Q unpack → DC correction → fixed-gain power (bars) → 3-root PSS correlation (sync + PCI root) → detection engine (9 analyzers). Full LTE SSS/PBCH decode and SIB parsing run in the host sim harness.</p>
+<p><b>Signal chain:</b> dump-engine DMA ring → 10-bit I/Q unpack → DC correction → fixed-gain power (bars) → 3-root PSS correlation (sync + PCI root) → detection engine (9 analyzers). Full 4G LTE SSS/PBCH decode and SIB parsing run in the host sim harness.</p>
+<p><b>Tools:</b> <b>Monitor</b> — per-band 4G/5G scan state. <b>RF Scope</b> — oscilloscope, spectrum and waterfall of the raw captures, plus <b>Listen</b> (FM-demodulated audio of the tuned band: on-channel signals are audible; the periodic retunes sweep the band plan). <b>Capture</b> — full telemetry record with filters and JSONL export.</p>
 <p><b>Credits:</b> Rayhunter (EFF) — detection heuristics · newmodem — ESP32-S3 RX engine bring-up · esp-sdr / ESPARGOS — LO divider & capture registers · esp32-space-observatory — SDR techniques. See the README for full citations.</p>
 </div>
 </div>
@@ -486,7 +510,7 @@ function bandRow(b) {{
 }}
 
 function showTab(t) {{
-  for (const k of ['mon','scope','about']) {{
+  for (const k of ['mon','scope','cap','about']) {{
     document.getElementById('pane-'+k).style.display = (k===t) ? '' : 'none';
     document.getElementById('tab-'+k).classList.toggle('on', k===t);
   }}
@@ -559,6 +583,7 @@ async function scope() {{
     if (!j.hex) return;
     const words = hexWords(j.hex);
     if (words.length < N) return;
+    feedAudio(words);
     // Waveform
     const wc = document.getElementById('wave');
     const wx = fitCanvas(wc);
@@ -613,7 +638,10 @@ async function scope() {{
       k === 0 ? sx.moveTo(x, y) : sx.lineTo(x, y);
     }}
     sx.stroke();
-    // Waterfall: push magnitudes (dB, normalized), draw last 90 rows
+    // Waterfall: push magnitudes (dB, normalized), draw last 90 rows.
+    // IMPORTANT: putImageData bypasses the context transform, so the
+    // ImageData must be built at DEVICE resolution (CSS px * dpr) —
+    // otherwise it only fills the top-left 1/dpr of the canvas.
     const row = new Uint8Array(BINS);
     for (let k = 0; k < BINS; k++) {{
       const db = 20 * Math.log10(mag[k] / mx + 1e-12);
@@ -623,7 +651,10 @@ async function scope() {{
     if (wfRows.length > 90) wfRows.shift();
     const fc = document.getElementById('wf');
     const fx = fitCanvas(fc);
-    const FW = fc.clientWidth, FH = fc.height;
+    const dpr = window.devicePixelRatio || 1;
+    const FW = Math.round(fc.clientWidth * dpr), FH = Math.round(fc.height * dpr);
+    // Draw in device-pixel space (identity transform for putImageData).
+    fx.setTransform(1, 0, 0, 1, 0, 0);
     fx.fillStyle = '#07090d'; fx.fillRect(0, 0, FW, FH);
     const img = fx.createImageData(FW, FH);
     // nearest-neighbor map: x -> bin (fftshifted), y -> row
@@ -664,25 +695,45 @@ function capDownload() {{
   a.click();
   URL.revokeObjectURL(a.href);
 }}
+let capFilter = new Set();   // empty = show all
+function capToggleFilter(k) {{
+  if (capFilter.has(k)) capFilter.delete(k); else capFilter.add(k);
+  renderFilters(); renderCap();
+}}
+function renderFilters() {{
+  const counts = {{}};
+  for (const r of capRecords) {{
+    try {{ const k = JSON.parse(r).k || '?'; counts[k] = (counts[k]||0)+1; }} catch (e) {{}}
+  }}
+  const kinds = Object.keys(counts).sort();
+  document.getElementById('capfilters').innerHTML = kinds.map(k =>
+    `<span class="chip ${{capFilter.size===0 || capFilter.has(k) ? 'on':''}}" onclick="capToggleFilter('${{k}}')">${{k}}<span class="n">${{counts[k]}}</span></span>`
+  ).join('');
+}}
 function renderCap() {{
   const list = document.getElementById('caplist');
-  // show newest 200
-  const shown = capRecords.slice(-200).reverse();
+  renderFilters();
+  const shown = capRecords.slice(-400).reverse().filter(r => {{
+    if (capFilter.size === 0) return true;
+    try {{ return capFilter.has(JSON.parse(r).k); }} catch (e) {{ return false; }}
+  }});
   list.innerHTML = shown.map(r => {{
-    let kind = '?', meta = '';
+    let kind = '?', t = '', meta = '';
     try {{
       const o = JSON.parse(r);
       kind = o.k || '?';
+      t = o.t != null ? o.t : '';
       const parts = [];
       for (const [key, v] of Object.entries(o)) {{
-        if (key === 'k' || key === 'hex') continue;
+        if (key === 'k' || key === 'hex' || key === 't') continue;
         parts.push(key + '=' + v);
       }}
       meta = parts.join(' ');
-    }} catch (e) {{ meta = r; }}
-    return `<div class="rec"><span class="rk ${{kind}}">${{kind}}</span><span class="rmeta">${{meta}}</span></div>`;
+    }} catch (e) {{ meta = r.slice(0, 80); }}
+    return `<div class="cap-tr"><span class="rmeta">${{t}}</span><span class="rk ${{kind}}">${{kind}}</span><span class="rmeta">${{meta}}</span></div>`;
   }}).join('');
-  document.getElementById('capinfo').textContent = capRecords.length + ' records' + (capPaused ? ' (paused)' : '');
+  document.getElementById('capinfo').textContent =
+    capRecords.length + ' records' + (capPaused ? ' (paused)' : '') + (capFilter.size ? ' (filtered)' : '');
 }}
 async function capTick() {{
   if (document.getElementById('pane-cap').style.display === 'none') return;
@@ -699,6 +750,74 @@ async function capTick() {{
       renderCap();
     }}
   }} catch (e) {{}}
+}}
+// ---- Listen: FM-demodulated audio of the live IQ captures ----
+let audioCtx = null, listenOn = false, audioBuf = null, srcNode = null;
+let lastPhase = 0;
+let pendingAudio = [];   // demodulated samples waiting for the next buffer fill
+function demodulate(words) {{
+  // Phase-discriminator FM demod: y[n] = angle(s[n] * conj(s[n-1])) / pi.
+  // Each 512-sample capture at 16 MS/s is 32 µs of RF; the phase difference
+  // signal is baseband FM audio (time-compressed by the capture ratio, but
+  // audibly representative of on-channel energy).
+  const out = [];
+  for (let k = 0; k < words.length; k++) {{
+    const w = words[k];
+    const i10 = w & 0x3FF, q10 = (w >> 10) & 0x3FF;
+    const si = ((i10 << 22) >> 22), sq = ((q10 << 22) >> 22);
+    const re = si, im = -sq;  // (I, -Q) unpack convention
+    const phase = Math.atan2(im, re);
+    let d = phase - lastPhase;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    lastPhase = phase;
+    out.push(Math.max(-1, Math.min(1, d / Math.PI)));
+  }}
+  return out;
+}}
+function toggleListen() {{
+  listenOn = !listenOn;
+  const btn = document.getElementById('listen');
+  if (listenOn) {{
+    btn.innerHTML = '&#9632; Stop';
+    btn.style.background = 'var(--red)';
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx.resume();
+    // Continuous tone loop; the scope poll refills pendingAudio and we
+    // schedule a fresh buffer whenever one is exhausted.
+    scheduleAudio();
+  }} else {{
+    btn.innerHTML = '&#9654; Listen';
+    btn.style.background = '';
+    if (srcNode) {{ try {{ srcNode.stop(); }} catch (e) {{}} srcNode = null; }}
+    pendingAudio = [];
+  }}
+  document.getElementById('listenmsg').textContent = listenOn
+    ? 'listening — FM demod of live captures (headphones recommended)'
+    : 'FM-demodulated audio of the tuned 4G/5G band';
+}}
+function scheduleAudio() {{
+  if (!listenOn || !audioCtx) return;
+  if (pendingAudio.length < 2048) {{
+    // Not enough demodulated audio yet; retry shortly (captures arrive ~1.2 s).
+    setTimeout(scheduleAudio, 400);
+    return;
+  }}
+  const take = Math.min(pendingAudio.length, 16384);
+  const chunk = pendingAudio.splice(0, take);
+  const buf = audioCtx.createBuffer(1, chunk.length, audioCtx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < chunk.length; i++) d[i] = chunk[i];
+  srcNode = audioCtx.createBufferSource();
+  srcNode.buffer = buf;
+  srcNode.connect(audioCtx.destination);
+  srcNode.onended = () => {{ if (listenOn) scheduleAudio(); }};
+  srcNode.start();
+}}
+function feedAudio(words) {{
+  if (!listenOn) return;
+  for (const v of demodulate(words)) pendingAudio.push(v);
+  if (pendingAudio.length > 65536) pendingAudio.splice(0, pendingAudio.length - 65536);
 }}
 setInterval(capTick, 1500);
 

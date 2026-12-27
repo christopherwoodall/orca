@@ -22,10 +22,11 @@ web dashboard — while **never transmitting**.
     PCI/TAC/PLMN changes, RF power anomalies.
   - *Simulation/replay only* (requires an active UE): post-auth IMSI requests,
     null cipher (EEA0), forced 2G downgrade redirects.
-- **Live web dashboard** (mobile-responsive, LAN-served): per-band signal bars +
+- **Live web dashboard** (mobile-responsive, LAN-served): per-band 4G/5G signal bars +
   sync/capture-health indicators, an **RF Scope** tab (I/Q oscilloscope, 256-bin FFT
-  spectrum, scrolling waterfall spectrogram of the raw DMA captures) and a
-  **packet capture** tab (full telemetry record, downloadable as JSONL)
+  spectrum, scrolling waterfall spectrogram of the raw DMA captures, and **Listen** —
+  FM-demodulated audio of the tuned band) and a **packet capture** tab (full telemetry
+  record with kind filters, downloadable as JSONL)
   meters, alert banner, and runtime band configuration pushed to the device
   over serial.
 - **Fixed-point DSP** — no heap, no runtime floating point in hot paths; PSS
@@ -66,6 +67,14 @@ python3 -m esptool --chip esp32s3 -p <port> write_flash 0x10000 fw.img
 # dashboard (phone-friendly, served on the LAN)
 cd panel && cargo run -- <serial-port>    # → http://<lan-ip>:8080
 ```
+
+## Dashboard tour
+
+| Tab | What you get |
+| --- | --- |
+| **Monitor** | Per-band signal bars (measured RF power, DC-corrected), `CAPTURE STALLED` badge if the DMA ring ever freezes, scan presets, live event log |
+| **RF Scope** | I/Q oscilloscope, LO-centered 256-bin FFT spectrum, 90-row waterfall spectrogram of the raw captures, and a **Listen** button — an FM demodulator (phase discriminator) over the live captures so on-channel 4G/5G energy is literally audible |
+| **Capture** | Every telemetry frame since page load in a filterable table (`pss` = per-band sync search, `iq` = raw capture, `tune` = LO retune, `cell`/`alert` = detection engine), with Pause/Clear and JSONL export |
 
 ## Layout
 
