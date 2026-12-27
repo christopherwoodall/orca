@@ -114,6 +114,19 @@ pub fn radio_init() {
     esp_println::println!("{{\"k\":\"dbg\",\"s\":\"radio_init:done\"}}");
 }
 
+/// libphy: enable the Wi-Fi RF subsystem (newmodem calls this right after
+/// PHY init, before any tuning — without it the RX ADC pipeline is not fed
+/// and the dump engine re-emits a stale FIFO pattern).
+/// Enable the Wi-Fi RF subsystem (safe wrapper over the libphy call).
+/// SAFETY: call once after PHY init, before tuning/capture.
+pub unsafe fn wifi_rf_enable() {
+    phy_wifi_enable_set(1);
+}
+
+unsafe extern "C" {
+    fn phy_wifi_enable_set(on: u32);
+}
+
 /// ROM pbus/rxclk functions (fixed addresses in the ESP32-S3 mask ROM).
 pub mod rom {
     type Plain = unsafe extern "C" fn();
@@ -188,6 +201,49 @@ pub fn snapshot_done() -> bool {
     read(CONTROL) & CTRL_DONE != 0
 }
 
+/// System-timer read (16 MHz, from the same crystal as the samples —
+/// newmodem's clock()). Not for both processors at the same time.
+fn clock_now() -> u64 {
+    const ASK: *mut u32 = 0x6002_3004 as *mut u32;
+    const HIGH: *mut u32 = 0x6002_3040 as *mut u32;
+    const LOW: *mut u32 = 0x6002_3044 as *mut u32;
+    unsafe {
+        write_volatile(ASK, 1 << 30);
+        while read_volatile(ASK) & (1 << 29) == 0 {}
+        ((read_volatile(HIGH) as u64) << 32) | read_volatile(LOW) as u64
+    }
+}
+
+use core::ptr::{read_volatile, write_volatile};
+
+/// newmodem-exact one-shot capture into BANK0 (0x3fcc_0000):
+/// stop → SOURCE poke → bank handoff → count → timer-aligned trigger →
+/// bounded DONE poll → CONTROL=0 → restore MEMORY_USE. The proven path.
+pub fn record_oneshot(count: usize) -> bool {
+    let n = count.min(MAX_SNAPSHOT) as u32;
+    let before = read(MEMORY_USE);
+    write(CONTROL, 0);
+    write(SOURCE, SOURCE_RX_IQ);
+    rmw(MEMORY_USE, 0xF, 2); // BANK_BIT for 0x3fcc_0000
+    let go = CTRL_ENABLE | CTRL_RATE_16M | n;
+    // Timer-aligned trigger (newmodem's trigger(): the engine does not
+    // finish if it has to wait for its trigger).
+    write(CONTROL, go);
+    write(CONTROL, go | CTRL_TRIGGER);
+    write(CONTROL, go);
+    // Bounded poll for DONE (~20 ms max).
+    let start = esp_hal::time::Instant::now();
+    while !snapshot_done() {
+        if start.elapsed() > esp_hal::time::Duration::from_millis(20) {
+            break;
+        }
+    }
+    let done = snapshot_done();
+    write(CONTROL, 0);
+    rmw(MEMORY_USE, 0xF, before & 0xF);
+    done
+}
+
 /// Release the engine after a completed snapshot (newmodem's record()
 /// epilogue): stop the engine and hand the bank back to the CPU. Without
 /// this the next capture can fail to re-arm and replay stale data.
@@ -235,6 +291,13 @@ pub fn set_gain(index: u32) {
     write(GAIN, preserved | held);
 }
 
+/// Release manual gain control back to the hardware AGC (newmodem's mode:
+/// clear the force bits, keep the register's low bits intact).
+pub fn release_gain() {
+    let preserved = read(GAIN) & 0x003F_FFFF;
+    write(GAIN, preserved);
+}
+
 /// Read the AGC's currently-chosen gain index. With no manual gain forced,
 /// the hardware AGC re-picks per capture — a HIGHER index means the
 /// front-end needed MORE gain, i.e. a WEAKER received signal.
@@ -260,8 +323,12 @@ pub fn gain_debug() -> (u32, u32) {
     (read(GAIN), read(FRONT))
 }
 
-/// Continuous circular capture (Turbo-mode style): engine runs forever on
-/// the given bank set. We use two banks.
+/// Continuous circular capture. Mirrors the audited esp-sdr ring encoding:
+/// CONTROL = RUN | CIRCULAR(0x00024000) | rate_bits — NO sample-count field
+/// (the 16384-pair ring free-runs); the engine writes the selected SRAM bank,
+/// and software rotates banks between reads. Our simplified single-bank
+/// version: read the freshest window of the mod-16384-pair ring from the
+/// selected bank each cycle (no bank rotation yet — see notes).
 pub fn ring_start(rate: Rate) {
     let rate_bits = match rate {
         Rate::Msps80 => 0,
@@ -269,17 +336,21 @@ pub fn ring_start(rate: Rate) {
         Rate::Msps16 => CTRL_RATE_16M,
     };
     write(CONTROL, 0);
-    // Both banks to the engine.
-    rmw(MEMORY_USE, 0xF, 0b0011);
+    // Single bank: the 0x3fcc_0000 aperture (newmodem's BANK_BIT = 1<<1;
+    // owner value 2). The 0x3fcd_0000 aperture holds our stack
+    // (_stack_start_cpu0 = 0x3fcdb700) and must NOT be handed to the engine.
+    rmw(MEMORY_USE, 0xF, 2);
     write(SOURCE, SOURCE_RX_IQ);
     write(WRITE_INDEX, 0);
-    // Circular + enable + rate.
-    write(CONTROL, CTRL_CIRCULAR | CTRL_ENABLE | rate_bits | 32_000);
+    // Circular + enable + rate (no count: the ring free-runs).
+    // EXPERIMENT: also set bit 15 (esp-sdr's "rx_clock" dump-clock
+    // select) — without it the ADC feed may be unclocked.
+    write(CONTROL, CTRL_CIRCULAR | CTRL_ENABLE | rate_bits | (1 << 15));
 }
 
-/// Current ring write index (in words, wraps at 2×BANK_WORDS).
+/// Current ring write position in IQ pairs (mod 16384).
 pub fn ring_pos() -> usize {
-    (read(WRITE_INDEX) / 4) as usize % (2 * BANK_WORDS)
+    (read(WRITE_INDEX) / 4) as usize % BANK_WORDS
 }
 
 /// Stop the engine and return the banks to the CPU.

@@ -97,14 +97,16 @@ fn main() -> ! {
             );
         }
         esp_println::println!("{{\"k\":\"dbg\",\"s\":\"phy-enabled\"}}");
+        // Enable the Wi-Fi RF subsystem (newmodem's step after PHY init;
+        // feeds the RX ADC pipeline — without it the dump engine emits a
+        // stale repeating pattern instead of live samples).
+        unsafe { rx::wifi_rf_enable() };
         rx::rom::work_mode();
         rx::rom::transmitter_off();
         rx::rom::receiver(true);
         rx::rom::receive_clock(true);
-        // Continuous circular capture across both banks: the ring never
-        // needs re-arming (the one-shot DONE path latches after one
-        // capture).
-        rx::ring_start(rx::Rate::Msps16);
+        // (Ring mode retained in rx.rs; the scan loop now uses the
+        // newmodem-exact one-shot path.)
         esp_println::println!("{{\"k\":\"dbg\",\"s\":\"rom-config-done\"}}");
     }
 
@@ -115,7 +117,6 @@ fn main() -> ! {
 
     let mut tick: u32 = 0;
     let mut scan_idx: usize = 0;
-    let mut last_ring_pos: usize = usize::MAX;
     loop {
         // Host command channel (panel pushes scan-list changes here).
         uart_cmd::poll();
@@ -140,11 +141,13 @@ fn main() -> ! {
                     rx::rom::transmitter_off();
                     rx::rom::receiver(true);
                     rx::rom::receive_clock(true);
-                    // Hold a FIXED manual gain after every tune (the AGC
-                    // re-normalizes post-AGC power to a constant, which
-                    // hides signal strength). With gain pinned, the
-                    // DC-corrected power we measure IS signal-dependent.
-                    rx::set_gain(rx::MANUAL_GAIN_INDEX);
+                    // Let the hardware AGC own the gain (newmodem's mode):
+                    // esp-sdr documents that the forced-index field is
+                    // COPIED INTO DUMP SAMPLES even when the gain did not
+                    // latch — a manual index can poison the sample stream.
+                    // Power telemetry is DC-corrected either way; per-band
+                    // honesty comes from the sync detector, not raw power.
+                    rx::release_gain();
                     // Settle time after retune (newmodem uses 3 ms; the RX
                     // pipeline needs it before captures are valid).
                     let settle = esp_hal::time::Instant::now();
@@ -180,22 +183,14 @@ fn main() -> ! {
             // current write position, then copy the most recent window.
             const SNAP: usize = 512;
             let mut words = [0u32; SNAP];
-            // Capture-liveness: the ring write position must have advanced
-            // since the last cycle; if it froze, the engine stalled and
-            // every downstream reading would be stale.
-            let pos_now = rx::ring_pos();
-            let ring_live = pos_now != last_ring_pos;
-            last_ring_pos = pos_now;
-            {
-                let start = pos_now + (2 * rx::BANK_WORDS) - SNAP;
+            words.fill(0xA5A0_055A);
+            // newmodem-exact one-shot capture (proven path): timer-aligned
+            // trigger, per-capture SOURCE poke, MEMORY_USE restore.
+            let done = rx::record_oneshot(SNAP);
+            let ring_live = done;
+            if done {
                 for k in 0..SNAP {
-                    let idx = (start + k) % (2 * rx::BANK_WORDS);
-                    let addr = if idx < rx::BANK_WORDS {
-                        rx::BANK0
-                    } else {
-                        rx::BANK1
-                    };
-                    words[k] = unsafe { addr.add(idx % rx::BANK_WORDS).read_volatile() };
+                    words[k] = unsafe { rx::BANK0.add(k).read_volatile() };
                 }
             }
             // Stash the latest capture for the panel's /api/iq scope view
@@ -220,6 +215,16 @@ fn main() -> ! {
                     rx::ring_pos(),
                     words[0],
                     words[1]
+                );
+                // Aperture probe: sample the candidate engine-write regions
+                // (cached aliases + the 0x40820000 uncached alias esp-sdr's
+                // ring uses) to find where live noise actually lands.
+                esp_println::println!(
+                    "{{\"t\":{},\"k\":\"dbg\",\"s\":\"probe\",\"a\":{:#x},\"b\":{:#x},\"c\":{:#x}}}",
+                    tick,
+                    unsafe { (0x3fcc_0000 as *const u32).add(100).read_volatile() },
+                    unsafe { (0x3fcd_0000 as *const u32).add(100).read_volatile() },
+                    unsafe { (0x4082_0000 as *const u32).add(100).read_volatile() },
                 );
             }
             // Unpack + feed the sync detector.
