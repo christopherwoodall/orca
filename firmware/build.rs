@@ -59,8 +59,10 @@ fn main() {
         let mut spec_r = [0.0f64; 512];
         let mut spec_i = [0.0f64; 512];
         for n in 0..62u32 {
-            let m = n + 1;
-            let phase = -std::f64::consts::PI * u as f64 * ((m * (m + 1)) % 63) as f64 / 63.0;
+            // TS 36.211 6.11.1.1: d_u(n) = exp(-j*pi*u*n(n+1)/63), n = 0..61.
+            // (The previous m = n+1 form evaluated a cyclic SHIFT of the
+            // root — near-orthogonal to a real cell's PSS at lag 0.)
+            let phase = -std::f64::consts::PI * u as f64 * ((n * (n + 1)) % 63) as f64 / 63.0;
             let sub = if (n as usize) < 31 {
                 n as isize - 31
             } else {

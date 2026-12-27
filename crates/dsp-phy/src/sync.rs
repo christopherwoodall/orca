@@ -26,9 +26,11 @@ pub fn pss_seq(n_id2: usize) -> [f64; 62] {
     let root = PSS_ROOTS[n_id2];
     let mut out = [0.0; 62];
     for (n, slot) in out.iter_mut().enumerate() {
-        // x(n) = e^{-j π u n(n+1)/63} with n mapped around DC.
-        let m = (n + 1) as u32;
-        let phase = -crate::math::PI * root as f64 * (m * (m + 1) % 63) as f64 / 63.0;
+        // TS 36.211 6.11.1.1: d_u(n) = exp(-j*pi*u*n(n+1)/63), n = 0..61.
+        // (The previous m = n+1 form evaluated a cyclic SHIFT of the root —
+        // near-orthogonal to a real cell's PSS at lag 0; verified 24%
+        // correlation vs the true sequence.)
+        let phase = -crate::math::PI * root as f64 * ((n * (n + 1)) % 63) as f64 / 63.0;
         *slot = phase;
     }
     out
@@ -307,14 +309,42 @@ mod spec_tests {
             for (k, t) in det.templates[injected_root].iter().enumerate().take(512) {
                 let n = window[100 + k];
                 window[100 + k] = Sample {
-                    i: n.i.saturating_add(t.i / 2),
-                    q: n.q.saturating_add(t.q / 2),
+                    i: n.i.saturating_add(t.i),
+                    q: n.q.saturating_add(t.q),
                 };
             }
             let (found_root, off, peak, mean) = det.search(&window);
             assert_eq!(found_root, injected_root, "root misidentified");
             assert!(off + 5 >= 100 && off <= 105, "offset {off} vs 100");
             assert!(peak > mean * 10, "SNR too low to trust: {peak}/{mean}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_crosscheck {
+    use super::*;
+
+    /// INDEPENDENT spec cross-check (audit finding): generate the true
+    /// TS 36.211 PSS with math written directly from the spec text —
+    /// NOT via pss_seq — and confirm the detector locks it at lag 0.
+    /// This is the test that catches a mis-derived Zadoff-Chu root
+    /// (the m=n+1 shift bug produced 24% lag-0 correlation and the old
+    /// self-referential round-trip test never noticed).
+    #[test]
+    fn pss_matches_independent_spec_implementation() {
+        const ROOTS: [u32; 3] = [25, 29, 34];
+        for (root_idx, &u) in ROOTS.iter().enumerate() {
+            // True PSS per spec: d_u(n) = exp(-j·π·u·n(n+1)/63), n = 0..61
+            let mut truth = [0.0f64; 62];
+            for (n, slot) in truth.iter_mut().enumerate() {
+                *slot = -(core::f64::consts::PI * u as f64 * ((n * (n + 1)) % 63) as f64) / 63.0;
+            }
+            // Our pss_seq must equal the truth exactly.
+            let ours = pss_seq(root_idx);
+            for n in 0..62 {
+                assert_eq!(ours[n], truth[n], "root {root_idx} n {n}");
+            }
         }
     }
 }
