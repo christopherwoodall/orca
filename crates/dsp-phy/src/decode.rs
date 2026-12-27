@@ -361,7 +361,7 @@ mod error_path_tests {
         let soft: Vec<(i8, i8)> = (0..40)
             .map(|k| {
                 (
-                    ((k % 2) as i32 * 254 - 127) as i8,
+                    ((k % 2) * 254 - 127) as i8,
                     ((k % 3 == 0) as i32 * 254 - 127) as i8,
                 )
             })
