@@ -104,9 +104,11 @@ hardware-fact table, and the clean-room policy.
 ## Credits & prior art
 
 This project stands on the shoulders of several efforts. The reference
-repositories below were **audited statically, never built or executed**, and
-contributed **hardware facts and architecture only** — every line of ORCA is
-clean-room, written from 3GPP TS 36.211/36.212/36.331 and the audited facts.
+repositories below were **read for study only — never built, executed, or
+copied from**. We wrote ORCA from 3GPP TS 36.211/36.212/36.331 plus the
+hardware facts those audits surfaced; see [notes/clean-room.md](notes/clean-room.md)
+for exactly what that means (and its honest limits). Descriptions below are
+our understanding of each project and are not endorsed by their authors.
 
 - **[EFF Rayhunter](https://github.com/EFForg/rayhunter)** ([docs](https://efforg.github.io/rayhunter/)) —
   the template for CSS/IMSI-catcher detection: the diagnostic log → control-plane
@@ -124,7 +126,7 @@ clean-room, written from 3GPP TS 36.211/36.212/36.331 and the audited facts.
   hardware facts only) — the qualification data for the dump engine: SRAM
   owner encoding, capture register semantics, 16 MS/s rate bit, and the
   alternate LO plan (1842–2209 MHz via 1.2× PLL + I²C divider select) that
-  ORCA clean-roomed in `firmware/src/tune.rs`.
+  ORCA reimplemented from that documented behavior in `firmware/src/tune.rs`.
 - **[esp32-space-observatory](https://github.com/Keven-Crick/esp32-space-observatory)**
   (GPL-3.0, hardware facts only) — the receive-only SDR discipline and the
   demonstration that ESP32-family radios can decode real 5G NR/LTE downlinks

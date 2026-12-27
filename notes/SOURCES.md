@@ -1,24 +1,25 @@
-# Citations
+# Sources
 
-External sources consulted during ORCA's development. All links verified
-at time of writing. See [clean-room.md](clean-room.md) for the audit-only
-policy applied to the reference repositories.
+External sources consulted during ORCA's development. Links current as of
+the dates we consulted them. See [clean-room.md](clean-room.md) for how
+the reference repositories were used.
 
 ## Reference repositories
 
 - **EFF Rayhunter** — CSS/IMSI-catcher detection on rooted Android phones
-  via Qualcomm QCDM diagnostic logs. The detection-heuristics template.
+  via Qualcomm QCDM diagnostic logs. Studied for the detection-heuristics
+  approach.
   https://github.com/EFForg/rayhunter
   Documentation: https://efforg.github.io/rayhunter/
 
 - **newmodem / nrwave** (HeroesLament) — `no_std` Rust 5G NR UE on the
-  ESP32-S3; RX engine bring-up recipe (ROM pbus calls, PHY init, capture
-  registers, LO divider reach).
+  ESP32-S3; studied for the RX engine bring-up approach (ROM pbus calls,
+  PHY init, capture registers, LO divider reach).
   https://github.com/HeroesLament/newmodem
 
-- **esp-sdr / ESPARGOS** — C-language ESP32-family SDR; dump-engine
-  register semantics, SRAM owner encoding, 16 MS/s rate bit, alternate
-  LO plan.
+- **esp-sdr / ESPARGOS** — C-language ESP32-family SDR; studied for
+  dump-engine register behavior, SRAM owner encoding, 16 MS/s rate bit,
+  and the alternate LO plan.
   https://github.com/ESPARGOS/esp-sdr
 
 - **esp32-space-observatory** (Keven-Crick) — receive-only ESP32 SDR
@@ -41,8 +42,8 @@ policy applied to the reference repositories.
 
 ## DSP techniques
 
-- Phase-discriminator FM demodulation (`angle(s[n]·conj(s[n−1])`) —
-  standard quadrature demodulator; see the GNU Radio Quadrature Demod
+- Phase-discriminator FM demodulation (`angle(s[n]·conj(s[n−1])`) — a
+  standard quadrature demodulator; compare the GNU Radio Quadrature Demod
   block. https://wiki.gnuradio.org/index.php/Quadrature_Demod
 - Hann window / radix-2 FFT (panel spectrum view) — standard DSP;
   Oppenheim & Schafer, *Discrete-Time Signal Processing*.
@@ -50,3 +51,9 @@ policy applied to the reference repositories.
   context transform, so ImageData must be sized in device pixels on
   high-DPI canvases.
   https://developer.mozilla.org/en-US/docs/Web/API/CanvasRenderingContext2D/putImageData
+
+## Attribution note
+
+Descriptions above summarize our understanding of each source at the time
+we consulted it; they are not endorsed by, affiliated with, or reviewed by
+the projects or their authors. Trademarks belong to their owners.

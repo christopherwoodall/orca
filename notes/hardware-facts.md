@@ -2,7 +2,7 @@
 
 Audited facts about the ESP32-S3's undocumented Wi-Fi test/dump engine.
 Learned from static audits of the reference repositories (see
-[cites.md](cites.md)); **not** from vendor documentation. Every ORCA
+[SOURCES.md](SOURCES.md)); **not** from vendor documentation. Every ORCA
 register write traces back to a row here.
 
 ## Register map
