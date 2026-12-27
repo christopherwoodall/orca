@@ -84,13 +84,22 @@ crates/dsp-phy          no_std fixed-point DSP: ring, CFO, decimation, PSS/SSS, 
 crates/sim-harness      synthetic LTE generation + attack-replay scenarios + golden tests
 firmware/               ESP32-S3 RX-only monitor (esp-hal + libphy, register-level RX engine)
 panel/                  web dashboard + serial bridge
+tools/                  dev scripts (serial monitor, social previews)
 ```
+
+Run `make` for the full self-documenting target list (setup / build / flash /
+serve / lint / test / ci).
 
 ## Safety & licensing
 
 - **Strictly receive-only on licensed frequencies.** The TX control register is
   never written; the PHY TX path is explicitly powered down
   (`rom_pbus_xpd_tx_off`); a TX-audit counter is streamed and must stay 0.
+
+## Credits & citations
+
+Full source citations — reference repositories, 3GPP specs, DSP techniques,
+and the audited hardware-fact table — live in [CITES.md](CITES.md).
 
 ## Credits & prior art
 
