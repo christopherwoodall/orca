@@ -98,8 +98,8 @@ serve / lint / test / ci).
 
 ## Credits & citations
 
-Full source citations — reference repositories, 3GPP specs, DSP techniques,
-and the audited hardware-fact table — live in [CITES.md](CITES.md).
+Research notes live in [notes/](notes/): citations, the audited
+hardware-fact table, and the clean-room policy.
 
 ## Credits & prior art
 
