@@ -49,6 +49,8 @@ pub struct PanelState {
     pub tx_audit: u32,
     /// Latest raw IQ capture for the scope tab: (mhz, tick, hex words).
     pub iq: Option<(u32, u32, String)>,
+    /// Recent alert records for the Alerts tab: (tick, analyzer, severity, raw line).
+    pub alert_log: Vec<(u32, String, u8, String)>,
 }
 
 /// RX-only LO envelopes (must match firmware/src/tune.rs).
@@ -231,6 +233,21 @@ canvas {{ width:100%; display:block; background:#07090d; border:1px solid var(--
          border-radius:8px; margin:.4rem 0 .2rem; }}
 .scope-label {{ font-size:.66rem; color:var(--faint); margin:.2rem 0 .9rem; }}
 
+/* Collapsible footnotes */
+details.foot {{
+  color:var(--faint); font-size:.64rem; line-height:1.5;
+  margin-top:.6rem; border:1px solid var(--line); border-radius:8px;
+  background:#0b0f16; padding:0;
+}}
+details.foot summary {{
+  cursor:pointer; padding:.45rem .7rem; font-weight:600; color:var(--dim);
+  list-style:none; user-select:none; touch-action:manipulation;
+}}
+details.foot summary::before {{ content:'ⓘ '; }}
+details.foot[open] summary {{ border-bottom:1px solid var(--line); color:var(--txt); }}
+details.foot[open] {{ padding-bottom:.5rem; }}
+details.foot > div {{ padding:.5rem .8rem 0; }}
+
 /* Sync badge */
 .badge {{ display:inline-block; font-size:.58rem; font-weight:700; letter-spacing:.06em;
          border-radius:4px; padding:.1rem .35rem; margin-left:.45rem; vertical-align:middle; }}
@@ -238,6 +255,29 @@ canvas {{ width:100%; display:block; background:#07090d; border:1px solid var(--
 .badge.dead {{ background:#3a0d0d; color:var(--red); border:1px solid #b62324; }}
 
 .about p {{ margin:.6rem 0; font-size:.85rem; color:var(--txt); line-height:1.55; }}
+#alertglossary p {{ margin:.55rem 0; font-size:.8rem; line-height:1.5; color:var(--txt); }}
+#alertglossary b {{ color:#fff; }}
+.noalerts {{ padding:1.4rem .6rem; color:var(--dim); font-size:.82rem; text-align:center; }}
+.alertrec {{ border:1px solid var(--line); border-left:3px solid var(--dim); border-radius:8px;
+            padding:.6rem .8rem; margin:.5rem 0; background:var(--panel2); }}
+.alertrec.sv-high {{ border-left-color:var(--red); }}
+.alertrec.sv-med {{ border-left-color:var(--amber); }}
+.alertrec.sv-low {{ border-left-color:var(--blue); }}
+.alertrec.sv-info {{ border-left-color:var(--dim); }}
+.ar-head {{ display:flex; gap:.8rem; align-items:baseline; }}
+.ar-t {{ color:var(--faint); font-size:.66rem; font-family:ui-monospace,Menlo,monospace; }}
+.ar-name {{ font-weight:700; font-size:.85rem; color:#fff; }}
+.ar-sev {{ margin-left:auto; font-size:.62rem; font-weight:700; letter-spacing:.05em;
+          text-transform:uppercase; padding:.12rem .5rem; border-radius:4px; }}
+.sv-high .ar-sev {{ background:#3a0d0d; color:var(--red); }}
+.sv-med .ar-sev {{ background:#2a2308; color:var(--amber); }}
+.sv-low .ar-sev {{ background:#0d1f33; color:var(--blue); }}
+.sv-info .ar-sev {{ background:#141a24; color:var(--dim); }}
+.ar-meaning {{ font-size:.78rem; color:var(--dim); margin-top:.35rem; line-height:1.45; }}
+.ar-raw {{ margin-top:.35rem; }}
+.ar-raw summary {{ cursor:pointer; font-size:.64rem; color:var(--faint); }}
+.ar-raw div {{ font-family:ui-monospace,Menlo,monospace; font-size:.66rem; color:var(--faint);
+               overflow-wrap:anywhere; padding-top:.25rem; }}
 .cap-tools {{ display:flex; gap:.45rem; margin:.4rem 0 .6rem; flex-wrap:wrap; }}
 .cap-filters {{ display:flex; gap:.4rem; flex-wrap:wrap; margin-bottom:.6rem; }}
 .chip {{
@@ -377,6 +417,7 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="tabs" role="tablist">
 <button class="tab on" id="tab-mon" onclick="showTab('mon')" role="tab">Monitor</button>
 <button class="tab" id="tab-scope" onclick="showTab('scope')" role="tab">RF Scope</button>
+<button class="tab" id="tab-alerts" onclick="showTab('alerts')" role="tab">Alerts</button>
 <button class="tab" id="tab-cap" onclick="showTab('cap')" role="tab">Capture</button>
 <button class="tab" id="tab-about" onclick="showTab('about')" role="tab">About</button>
 </div>
@@ -388,13 +429,13 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="ct"><h2>Cellular bands</h2><span id="scaninfo"></span></div>
 <!-- per-band rows: 4G LTE / 5G NR scan -->
 <div id="bands"></div>
-<div class="foot">Signal bars = measured RF power (uncalibrated relative indicator; hardware AGC, DC-corrected). <b>CELL DETECTED</b> requires sustained PSS sync — no detection claim without it. Band/duplex label per 3GPP band plan; actual RAT confirmed only on sync decode.</div>
+<details class="foot"><summary>What am I looking at?</summary><div>Signal bars = measured RF power (uncalibrated relative indicator; hardware AGC, DC-corrected). <b>CELL DETECTED</b> requires sustained PSS sync — no detection claim without it. Band/duplex label per 3GPP band plan; actual RAT confirmed only on sync decode.</div></details>
 </div>
 
 <div class="card">
 <div class="ct"><h2>Band power history</h2><span id="histinfo">live</span></div>
 <canvas id="hist" height="160"></canvas>
-<div class="foot">Received RF power per band over time (last 5 min). Pick up your phone, key a Wi-Fi scan, or walk toward the window — the traces respond to real RF.</div>
+<details class="foot"><summary>About this chart</summary><div>Received RF power per band over time (last 5 min). Pick up your phone, key a Wi-Fi scan, or walk toward the window — the traces respond to real RF.</div></details>
 </div>
 
 <div class="card">
@@ -409,7 +450,7 @@ button.go:active {{ background:#2f7fe0; }}
 <button class="go" onclick="apply()">Apply</button>
 <span id="msg"></span>
 </div>
-<div class="foot">MHz, comma-separated. Reachable: B41/n41 2496–2690 · B7/n7 2620–2690 · B40/n40 2350–2360 · B2/n2 1930–1990 (via 6/5 LO divider).</div>
+<details class="foot"><summary>Band reference</summary><div>MHz, comma-separated. Reachable: B41/n41 2496–2690 · B7/n7 2620–2690 · B40/n40 2350–2360 · B2/n2 1930–1990 (via 6/5 LO divider).</div></details>
 </div>
 
 <div class="card">
@@ -433,9 +474,27 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="scope-label">Waterfall — spectrum history (newest at top)</div>
 <canvas id="const" height="200"></canvas>
 <div class="scope-label">I/Q constellation — each dot is one sample of the live capture (cloud = noise; shapes = modulation)</div>
-<div class="foot">Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM) on the currently tuned 4G LTE / 5G NR band. Waveform shows the downlink signal; the spectrum and waterfall reveal carriers, interference and bursts across the captured bandwidth. Receive-only; no transmission ever occurs (tx_audit stays 0).</div>
+<details class="foot"><summary>How the scope works</summary><div>Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM) on the currently tuned 4G LTE / 5G NR band. Waveform shows the downlink signal; the spectrum and waterfall reveal carriers, interference and bursts across the captured bandwidth. Receive-only; no transmission ever occurs (tx_audit stays 0).</div></details>
 </div>
 </div><!-- /pane-scope -->
+
+<div id="pane-alerts" style="display:none">
+<div class="card">
+<div class="ct"><h2>Detection alerts</h2><span id="alertinfo">no alerts</span></div>
+<div id="alertlist"></div>
+<details class="foot"><summary>What do these alerts mean?</summary><div id="alertglossary">
+<p><b>IMSI Requested</b> — the network asked a phone for its raw identity (IMSI) after it had already authenticated. Legitimate networks almost never need this; IMSI catchers use it to enumerate subscribers. <i>Severity: High when it happens outside attach; Low otherwise.</i></p>
+<p><b>2G Downgrade Redirect</b> — a connection was steered to a 2G/GERAN cell (or released with a redirect). 2G has weak encryption and no network authentication of the tower — the classic downgrade attack used by stingrays. <i>Severity: High.</i></p>
+<p><b>SIB6/7 Downgrade</b> — the broadcast system information priorities were changed to prefer 3G/2G over 4G, pushing phones onto weaker legacy networks. <i>Severity: High.</i></p>
+<p><b>Null Cipher</b> — traffic was moved to EEA0/NEA0, i.e. <i>unencrypted</i> on an otherwise encrypted network. Sometimes used legitimately by operators, but also the simplest interception enabler. <i>Severity: High.</i></p>
+<p><b>Incomplete SIB</b> — a cell broadcast system information block with missing/zeroed entries. Cheap fake cells often emit malformed SIBs. <i>Severity: Medium.</i></p>
+<p><b>Unexpected Cell Change</b> — the serving cell's PCI or TAC changed while the phone stayed put (and not at a handover boundary). A deployed catcher typically appears as a brand-new cell ID. <i>Severity: Medium.</i></p>
+<p><b>RF Anomaly</b> — power spikes or sustained saturation outside normal patterns. Corroborating evidence, not proof on its own. <i>Severity: Low.</i></p>
+<p><b>Diagnostic</b> — information from the diagnostic watch-list (identity requests, suspicious reject causes). <i>Severity: Informational.</i></p>
+<p>Passive-capable detections (cell changes, SIB anomalies, RF patterns) run on live captures. Active-UE-dependent detections (identity requests, null cipher, downgrades) require the UE-side event stream and run in simulation/replay until that hardware path exists.</p>
+</div></details>
+</div>
+</div><!-- /pane-alerts -->
 
 <div id="pane-cap" style="display:none">
 <div class="card">
@@ -450,7 +509,7 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="cap-tr cap-h"><span>t</span><span>kind</span><span>detail</span></div>
 <div id="caplist"></div>
 </div>
-<div class="foot">Full-fidelity record of every telemetry frame the device has sent since page load. Filter by kind with the chips above; click Download for newline-delimited JSON suitable for offline analysis. pss = per-band 4G/5G sync search, iq = raw capture window, tune = LO retune, cell/alert = detection engine output.</div>
+<details class="foot"><summary>Record kinds &amp; export</summary><div>Full-fidelity record of every telemetry frame the device has sent since page load. Filter by kind with the chips above; click Download for newline-delimited JSON suitable for offline analysis. pss = per-band 4G/5G sync search, iq = raw capture window, tune = LO retune, cell/alert = detection engine output.</div></details>
 </div>
 </div><!-- /pane-cap -->
 
@@ -509,7 +568,7 @@ function bandRow(b) {{
 }}
 
 function showTab(t) {{
-  for (const k of ['mon','scope','cap','about']) {{
+  for (const k of ['mon','scope','alerts','cap','about']) {{
     document.getElementById('pane-'+k).style.display = (k===t) ? '' : 'none';
     document.getElementById('tab-'+k).classList.toggle('on', k===t);
   }}
@@ -773,6 +832,48 @@ async function scope() {{
   }} catch (e) {{}}
 }}
 setInterval(scope, 1200);
+
+// ---- Alerts tab ----
+const SEV_NAMES = ['Informational', 'Low', 'Medium', 'High'];
+const SEV_CLASS = ['sv-info', 'sv-low', 'sv-med', 'sv-high'];
+const ALERT_MEANING = {{
+  'ImsiRequested': 'The network asked for a raw subscriber identity (IMSI) — the classic catcher move. Legitimate networks rarely need it after authentication.',
+  'ConnectionRedirect2gDowngrade': 'Connection steered toward 2G — weak encryption, no tower authentication. Classic downgrade attack.',
+  'LteSib6And7Downgrade': 'Broadcast priorities changed to prefer legacy (3G/2G) over 4G — pushing phones onto weaker networks.',
+  'NullCipher': 'Traffic moved to unencrypted mode (EEA0/NEA0) on an encrypted network.',
+  'NasNullCipher': 'Signaling (NAS) moved to null cipher — unencrypted control plane.',
+  'IncompleteSib': 'Malformed/missing broadcast system information — cheap fake cells often emit these.',
+  'CellChange': 'Serving cell identity changed without a handover — a new (possibly rogue) cell appeared.',
+  'RfAnomaly': 'Unusual RF power pattern — corroborating evidence, not proof alone.',
+  'Diagnostic': 'Diagnostic watch-list event (identity request type or suspicious reject cause).'
+}};
+async function alertsTick() {{
+  if (document.getElementById('pane-alerts').style.display === 'none') return;
+  try {{
+    const r = await fetch('/api/alerts');
+    if (!r.ok) return;
+    const list = await r.json();
+    const el = document.getElementById('alertlist');
+    document.getElementById('alertinfo').textContent =
+      list.length === 0 ? 'no alerts — monitoring is quiet' : list.length + ' alerts';
+    if (list.length === 0) {{
+      el.innerHTML = '<div class="noalerts">No alerts. The detection engine is armed; any cell-site-simulator behavior in the captured control plane will appear here with severity and an explanation.</div>';
+      return;
+    }}
+    el.innerHTML = list.map(a => {{
+      const meaning = ALERT_MEANING[a.a] || 'See the glossary below.';
+      const sev = a.sv ?? 1;
+      return `<div class="alertrec ${{SEV_CLASS[sev] || 'sv-low'}}">
+        <div class="ar-head"><span class="ar-t">t=${{a.t}}</span>
+          <span class="ar-name">${{a.a}}</span>
+          <span class="ar-sev">${{SEV_NAMES[sev] || '?'}}</span></div>
+        <div class="ar-meaning">${{meaning}}</div>
+        <details class="ar-raw"><summary>raw record</summary><div>${{a.raw}}</div></details>
+      </div>`;
+    }}).join('');
+  }} catch (e) {{}}
+}}
+setInterval(alertsTick, 2000);
 
 // ---- Capture tab: full-fidelity telemetry record ----
 let capRecords = [];   // raw JSON strings, newest last
@@ -1106,6 +1207,7 @@ pub fn run(port: String) -> std::io::Result<()> {
         ticks: 0,
         tx_audit: 0,
         iq: None,
+        alert_log: Vec::new(),
     }));
     let (tx, rx): (Sender<String>, Receiver<String>) = channel();
 
@@ -1201,6 +1303,19 @@ pub fn run(port: String) -> std::io::Result<()> {
                     // Numeric severity field (machine-stable); fall back
                     // to 1 if absent.
                     let sev = json_num(&line, "sv").unwrap_or(1).clamp(0, 3) as u8;
+                    // Keep the record for the Alerts tab (bounded ring).
+                    let tick = json_num(&line, "t").unwrap_or(0) as u32;
+                    let mut analyzer = String::new();
+                    if let Some(a0) = line.find("\"a\":\"") {
+                        let rest = &line[a0 + 5..];
+                        if let Some(a1) = rest.find('"') {
+                            analyzer = rest[..a1].to_string();
+                        }
+                    }
+                    s.alert_log.push((tick, analyzer, sev, line.clone()));
+                    if s.alert_log.len() > 200 {
+                        s.alert_log.remove(0);
+                    }
                     if sev > s.max_alert_severity {
                         s.max_alert_severity = sev;
                     }
@@ -1250,6 +1365,27 @@ pub fn run(port: String) -> std::io::Result<()> {
                     }
                 }
                 ("200 OK", "ok".to_string(), "text/plain")
+            }
+            "/api/alerts" => {
+                let s = state.lock().unwrap();
+                let items: Vec<String> = s
+                    .alert_log
+                    .iter()
+                    .rev()
+                    .take(100)
+                    .map(|(t, a, sv, raw)| {
+                        format!(
+                            "{{\"t\":{t},\"a\":\"{}\",\"sv\":{sv},\"raw\":\"{}\"}}",
+                            json_escape(a),
+                            json_escape(raw)
+                        )
+                    })
+                    .collect();
+                (
+                    "200 OK",
+                    format!("[{}]", items.join(",")),
+                    "application/json",
+                )
             }
             "/api/stream" => ("200 OK", log_html(&state), "text/html"),
             "/api/all" => {
