@@ -399,7 +399,13 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="ct"><h2>Cellular bands</h2><span id="scaninfo"></span></div>
 <!-- per-band rows: 4G LTE / 5G NR scan -->
 <div id="bands"></div>
-<div class="foot">Signal bars = measured RF power (uncalibrated relative indicator; fixed manual gain, DC-corrected). <b>CELL DETECTED</b> requires sustained PSS sync — no detection claim without it. Band/duplex label per 3GPP band plan; actual RAT confirmed only on sync decode.</div>
+<div class="foot">Signal bars = measured RF power (uncalibrated relative indicator; hardware AGC, DC-corrected). <b>CELL DETECTED</b> requires sustained PSS sync — no detection claim without it. Band/duplex label per 3GPP band plan; actual RAT confirmed only on sync decode.</div>
+</div>
+
+<div class="card">
+<div class="ct"><h2>Band power history</h2><span id="histinfo">live</span></div>
+<canvas id="hist" height="160"></canvas>
+<div class="foot">Received RF power per band over time (last 5 min). Pick up your phone, key a Wi-Fi scan, or walk toward the window — the traces respond to real RF.</div>
 </div>
 
 <div class="card">
@@ -436,6 +442,8 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="scope-label">Spectrum — 256-bin power vs frequency offset from LO</div>
 <canvas id="wf" height="180"></canvas>
 <div class="scope-label">Waterfall — spectrum history (newest at top)</div>
+<canvas id="const" height="200"></canvas>
+<div class="scope-label">I/Q constellation — each dot is one sample of the live capture (cloud = noise; shapes = modulation)</div>
 <div class="foot">Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM) on the currently tuned 4G LTE / 5G NR band. Waveform shows the downlink signal; the spectrum and waterfall reveal carriers, interference and bursts across the captured bandwidth. Receive-only; no transmission ever occurs (tx_audit stays 0).</div>
 </div>
 </div><!-- /pane-scope -->
@@ -482,15 +490,16 @@ function bandRow(b) {{
   const det = b.hits > 0;
   const st = det ? ['CELL DETECTED','ok'] : (b.rssi > 0 ? ['RECEIVING','rx'] : ['listening','idle']);
   // Signal bars from measured RF power (per-mille of ADC full-scale,
-  // DC-corrected, fixed manual gain). Uncalibrated relative indicator:
-  // the observed live range on this hardware is roughly 470–530, so the
-  // thresholds are spaced across that window. Stronger signal = more bars.
+  // DC-corrected, hardware AGC). Uncalibrated relative indicator:
+  // observed live range on this hardware is ~10 (noise floor) to ~250
+  // (strong nearby transmitter), so thresholds span that window.
+  // Stronger signal = more bars.
   let level;
   if (b.hits > 0) level = 5;
-  else if (b.rssi >= 522) level = 5;
-  else if (b.rssi >= 512) level = 4;
-  else if (b.rssi >= 502) level = 3;
-  else if (b.rssi >= 490) level = 2;
+  else if (b.rssi >= 180) level = 5;
+  else if (b.rssi >= 90) level = 4;
+  else if (b.rssi >= 45) level = 3;
+  else if (b.rssi >= 20) level = 2;
   else if (b.rssi > 0) level = 1;
   else level = 0;
   let bars = '';
@@ -516,6 +525,51 @@ function showTab(t) {{
   }}
 }}
 
+// ---- Band power history chart ----
+const hist = new Map();  // mhz -> rssi samples
+const HIST_COLORS = ['#4d9fff', '#3fd68c', '#e3b341', '#c297ff', '#f47067', '#79c0ff', '#7ee787'];
+function drawHist(state) {{
+  const c = document.getElementById('hist');
+  if (!c || document.getElementById('pane-mon').style.display === 'none') return;
+  const x = fitCanvas(c);
+  const W = c.clientWidth, H = c.height;
+  x.fillStyle = '#07090d'; x.fillRect(0, 0, W, H);
+  // grid
+  x.strokeStyle = '#1f2733'; x.lineWidth = 1;
+  for (let g = 1; g < 4; g++) {{
+    x.beginPath(); x.moveTo(0, H*g/4); x.lineTo(W, H*g/4); x.stroke();
+  }}
+  let maxV = 10;
+  for (const h of hist.values()) maxV = Math.max(maxV, ...h);
+  const nice = Math.ceil(maxV / 50) * 50;
+  let i = 0;
+  for (const [mhz, h] of hist) {{
+    const col = HIST_COLORS[i % HIST_COLORS.length];
+    x.strokeStyle = col; x.lineWidth = 1.6; x.beginPath();
+    for (let k = 0; k < h.length; k++) {{
+      const px = k / 319 * W;
+      const py = H - Math.min(1, h[k] / nice) * (H - 6) - 3;
+      k === 0 ? x.moveTo(px, py) : x.lineTo(px, py);
+    }}
+    x.stroke();
+    // legend dot + label at the right end
+    if (h.length) {{
+      const ly = H - Math.min(1, h[h.length-1] / nice) * (H - 6) - 3;
+      x.fillStyle = col;
+      x.beginPath(); x.arc(W - 34, ly.clamp(8, H-8), 3, 0, 6.3); x.fill();
+      x.font = '10px ui-monospace,Menlo,monospace';
+      x.fillText(mhz, W - 28, ly.clamp(8, H-8) + 3);
+    }}
+    i++;
+  }}
+  // scale label
+  x.fillStyle = '#5a6472'; x.font = '10px ui-monospace,Menlo,monospace';
+  x.fillText('0', 4, H - 4);
+  x.fillText(String(nice), 4, 12);
+  document.getElementById('histinfo').textContent = hist.size + ' bands · last ' +
+    Math.round([...hist.values()][0]?.length * (state ? 4 : 4)) + ' samples';
+}}
+
 async function refresh() {{
   try {{
     const r = await fetch('/api/state');
@@ -531,6 +585,15 @@ async function refresh() {{
     if (s.max_sev >= 3) {{ b.className='alert crit'; b.textContent='⚠ CSS ACTIVITY DETECTED — see event log'; }}
     else if (s.max_sev == 2) {{ b.className='alert warn'; b.textContent='⚠ Suspicious activity — see event log'; }}
     else {{ b.className='alert ok'; b.textContent='No anomalies detected (passive monitoring)'; }}
+
+    // Per-band power history (for the live chart).
+    for (const bd of s.bands) {{
+      let h = hist.get(bd.mhz);
+      if (!h) {{ h = []; hist.set(bd.mhz, h); }}
+      h.push(bd.rssi);
+      if (h.length > 320) h.shift();
+    }}
+    drawHist(s);
   }} catch (e) {{}}
 }}
 
@@ -574,6 +637,7 @@ function fitCanvas(c) {{
   return x;
 }}
 let wfRows = [];
+let peakHold = new Float64Array(BINS);
 async function scope() {{
   if (document.getElementById('pane-scope').style.display === 'none') return;
   try {{
@@ -628,7 +692,21 @@ async function scope() {{
     const sx = fitCanvas(sc);
     const SW = sc.clientWidth, SH = sc.height;
     sx.fillStyle = '#07090d'; sx.fillRect(0, 0, SW, SH);
-    sx.strokeStyle = '#4d9fff'; wx.lineWidth = 1;
+    // Peak-hold trace (max per bin since page load) — dim amber.
+    if (peakHold.length !== BINS) peakHold = new Float64Array(BINS);
+    for (let k = 0; k < BINS; k++) peakHold[k] = Math.max(peakHold[k], mag[k]);
+    sx.strokeStyle = 'rgba(227,179,65,.35)'; sx.lineWidth = 1;
+    sx.beginPath();
+    for (let k = 0; k < BINS; k++) {{
+      const kk = (k + BINS/2) % BINS;
+      const db = 20 * Math.log10(peakHold[kk] / mx + 1e-12);
+      const y = SH - Math.max(0, (db + 70) / 70) * SH;
+      const x = k / BINS * SW;
+      k === 0 ? sx.moveTo(x, y) : sx.lineTo(x, y);
+    }}
+    sx.stroke();
+    // Live trace — bright blue on top.
+    sx.strokeStyle = '#4d9fff'; sx.lineWidth = 1.2;
     sx.beginPath();
     for (let k = 0; k < BINS; k++) {{
       const kk = (k + BINS/2) % BINS; // fftshift
@@ -638,6 +716,30 @@ async function scope() {{
       k === 0 ? sx.moveTo(x, y) : sx.lineTo(x, y);
     }}
     sx.stroke();
+    // Constellation: scatter the raw samples.
+    {{
+      const cc = document.getElementById('const');
+      const cx = fitCanvas(cc);
+      const CW = cc.clientWidth, CH = cc.height;
+      cx.fillStyle = '#07090d'; cx.fillRect(0, 0, CW, CH);
+      // axes
+      cx.strokeStyle = '#1f2733';
+      cx.beginPath(); cx.moveTo(CW/2, 0); cx.lineTo(CW/2, CH); cx.stroke();
+      cx.beginPath(); cx.moveTo(0, CH/2); cx.lineTo(CW, CH/2); cx.stroke();
+      // scale: max |I|,|Q| over the window (with floor)
+      let m = 1;
+      for (let k = 0; k < N; k++) {{
+        const [iv, qv] = unpack(words[k]);
+        m = Math.max(m, Math.abs(iv), Math.abs(qv));
+      }}
+      cx.fillStyle = 'rgba(77,159,255,.55)';
+      for (let k = 0; k < N; k += 2) {{
+        const [iv, qv] = unpack(words[k]);
+        const px = CW/2 + (iv / m) * (CW/2 - 6);
+        const py = CH/2 - (qv / m) * (CH/2 - 6);
+        cx.fillRect(px - 1, py - 1, 2, 2);
+      }}
+    }}
     // Waterfall: push magnitudes (dB, normalized), draw last 90 rows.
     // IMPORTANT: putImageData bypasses the context transform, so the
     // ImageData must be built at DEVICE resolution (CSS px * dpr) —
