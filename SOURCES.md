@@ -1,8 +1,8 @@
 # Sources
 
 External sources consulted during ORCA's development. Links current as of
-the dates we consulted them. See [clean-room.md](clean-room.md) for how
-the reference repositories were used.
+the dates we consulted them. Reference repositories were read for study
+only — never built, executed, or copied from.
 
 ## Reference repositories
 

@@ -98,17 +98,17 @@ serve / lint / test / ci).
 
 ## Credits & citations
 
-Research notes live in [notes/](notes/): citations, the audited
-hardware-fact table, and the clean-room policy.
+Sources and citations: [SOURCES.md](SOURCES.md).
 
 ## Credits & prior art
 
 This project stands on the shoulders of several efforts. The reference
 repositories below were **read for study only — never built, executed, or
 copied from**. We wrote ORCA from 3GPP TS 36.211/36.212/36.331 plus the
-hardware facts those audits surfaced; see [notes/clean-room.md](notes/clean-room.md)
-for exactly what that means (and its honest limits). Descriptions below are
-our understanding of each project and are not endorsed by their authors.
+hardware facts those audits surfaced. Reference repos were read for study
+only — never built, executed, or copied from; our implementation is written
+from the specs. Descriptions below are our understanding of each project
+and are not endorsed by their authors.
 
 - **[EFF Rayhunter](https://github.com/EFForg/rayhunter)** ([docs](https://efforg.github.io/rayhunter/)) —
   the template for CSS/IMSI-catcher detection: the diagnostic log → control-plane
