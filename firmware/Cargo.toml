@@ -1,0 +1,33 @@
+[package]
+name = "esp32-rayhunter-fw"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "RX-only ESP32-S3 cellular monitor firmware: raw I/Q capture, fixed-point DSP, CSS detection, serial telemetry."
+
+# esp-bootloader-esp-idf is a link-only dependency (linker scripts via its
+# build script); cargo's unused-dependency lint can't see that.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[[bin]]
+name = "esp32-rayhunter-fw"
+path = "src/main.rs"
+
+[dependencies]
+esp-hal = { version = "1.0", features = ["esp32s3"] }
+esp-println = { version = "0.19", features = ["esp32s3", "uart"] }
+# Link-only dependency: contributes the ESP-IDF bootloader memory-layout
+# linker scripts (hal-defaults.x + fragments) via its build script.
+esp-bootloader-esp-idf = { version = "0.7", features = ["esp32s3"] }
+rayhunter-core = { path = "../crates/rayhunter-core", default-features = false }
+dsp-phy = { path = "../crates/dsp-phy", default-features = false, features = ["libm"] }
+esp-phy = { version = "0.4", features = ["esp32s3"] }
+esp-wifi-sys-esp32s3 = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "off"
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,16 @@
+[package]
+name = "dsp-phy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fixed-point no_std DSP: I/Q ring buffer, CFO estimation/correction, decimation, cell search and broadcast decode. Built from facts in GPL reference repos (esp-sdr, espsoup, esp32-space-observatory) and 3GPP specs; no code copied."
+
+[features]
+default = ["std"]
+std = []
+# no_std builds pull libm for the f64 math used at init/estimation time
+# (hot per-sample paths are pure integer).
+libm = ["dep:libm"]
+
+[dependencies]
+libm = { version = "0.2", optional = true }

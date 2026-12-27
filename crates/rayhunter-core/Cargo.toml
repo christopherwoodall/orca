@@ -1,0 +1,13 @@
+[package]
+name = "rayhunter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CSS/IMSI-catcher detection heuristics ported from EFF Rayhunter, fed by a technology-agnostic ControlPlaneEvent abstraction. no_std friendly."
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+# Intentionally empty: no_std, no heap required for hot paths.

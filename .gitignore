@@ -1,0 +1,33 @@
+# Build artifacts
+target/
+firmware/target/
+panel/target/
+
+# Rust
+**/*.rs.bk
+
+# Beads / Dolt local state
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+.beads/
+*.gate.lock*
+
+# OpenSpec working state
+openspec/changes/*/tasks.md
+
+# OS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+# Agent/scratch artifacts not part of the project
+.claude/
+.cursor/
+.codex/
+.agents/
+CLAUDE.md
+AGENTS.md

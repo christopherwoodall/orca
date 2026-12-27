@@ -1,0 +1,217 @@
+//! Main firmware: dual-core RX-only cellular monitor.
+//!
+//! Core 0 (PRO, the one main() starts on): time-critical capture + DSP.
+//! Core 1 (APP): analysis engine, telemetry over USB-Serial/JTAG.
+//!
+//! Telemetry format (newline-delimited, over USB-CDC/UART):
+//!   {t:<ms>,k:"stat",...}    — periodic status (captures, drops, gain)
+//!   {t:<ms>,k:"cell",...}    — decoded cell metadata
+//!   {t:<ms>,k:"alert",...}   — heuristic alerts
+//!   {t:<ms>,k:"txaudit",n:N} — TX audit counter (must stay 0)
+//!
+//! STRICTLY RX-ONLY: the TX control register is never written; the tune
+//! module refuses frequencies outside the audited LO envelopes.
+
+#![no_std]
+#![no_main]
+
+mod rx;
+mod tune;
+mod phy_init;
+mod uart_cmd;
+
+// Build-time-generated PSS templates (no runtime f64).
+include!(concat!(env!("OUT_DIR"), "/pss_templates.rs"));
+
+use esp_hal::main as entry;
+
+/// Integer PSS search over the const templates (no f64, no alloc).
+fn pss_search(window: &[dsp_phy::iq::Sample]) -> (usize, usize, i64, i64) {
+    const SCALE: i64 = 1 << 16;
+    let l = window.len().min(512);
+    let mut best = (0usize, 0usize, 0i64);
+    let mut total = 0i64;
+    for (ri, tmpl) in PSS_TEMPLATES.iter().enumerate() {
+        for off in 0..=(window.len().saturating_sub(l)) {
+            let mut acc_i = 0i64;
+            let mut acc_q = 0i64;
+            for k in 0..l {
+                let s = window[off + k];
+                let (ti, tq) = tmpl[k];
+                acc_i += s.i as i64 * ti as i64 + s.q as i64 * tq as i64;
+                acc_q += s.q as i64 * ti as i64 - s.i as i64 * tq as i64;
+            }
+            let p = (acc_i / SCALE) * (acc_i / SCALE) + (acc_q / SCALE) * (acc_q / SCALE);
+            total += p;
+            if p > best.2 {
+                best = (ri, off, p);
+            }
+        }
+    }
+    let n = (window.len().saturating_sub(512) + 1).max(1) * 3;
+    (best.0, best.1, best.2, total / n as i64)
+}
+
+/// Panic handler: print and halt (zero-panic discipline — hot paths are
+/// panic-free by construction; this is the last resort).
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    esp_println::println!("{{\"k\":\"panic\",\"msg\":\"{}\"}}", info);
+    loop {}
+}
+
+#[entry]
+fn main() -> ! {
+    esp_println::println!("{{\"k\":\"boot\",\"stage\":\"entry\"}}");
+    // HAL init: default clocks (static buffers only, no heap).
+    let peripherals = esp_hal::init(esp_hal::Config::default());
+    let _ = peripherals;
+    esp_println::println!("{{\"k\":\"boot\",\"stage\":\"hal-init-done\"}}");
+
+    // Bring the radio up in RX-only mode.
+    let engine = rx::RxEngine::take();
+
+    // PHY init: raw power-on (in RxEngine::take) then direct libphy init
+    // with PHY_RF_CAL_NONE (efuse defaults — avoids the hang-prone full RF
+    // calibration), then the ROM pbus config: work mode, TX off, RX on, RX clk.
+    let monitoring = engine.is_some();
+    if monitoring {
+        esp_println::println!("{{\"k\":\"dbg\",\"s\":\"phy-init\"}}");
+        // Direct libphy init: no calibration data, CAL_NONE mode.
+        // SAFETY: single-threaded init; PHY powered on by radio_init.
+        unsafe {
+            esp_wifi_sys_esp32s3::include::register_chipv7_phy(
+                &crate::phy_init::PHY_INIT_DATA,
+                &raw mut crate::phy_init::PHY_CAL_SCRATCH,
+                esp_wifi_sys_esp32s3::include::esp_phy_calibration_mode_t_PHY_RF_CAL_NONE,
+            );
+        }
+        esp_println::println!("{{\"k\":\"dbg\",\"s\":\"phy-enabled\"}}");
+        rx::rom::work_mode();
+        rx::rom::transmitter_off();
+        rx::rom::receiver(true);
+        rx::rom::receive_clock(true);
+        esp_println::println!("{{\"k\":\"dbg\",\"s\":\"rom-config-done\"}}");
+    }
+
+    // Detection engine + cell database (static, heap-free).
+    let mut detector = rayhunter_core::Engine::new();
+    let mut cell_db = rayhunter_core::cell_db::CellDb::new();
+    esp_println::println!("{{\"k\":\"dbg\",\"s\":\"engine-built\"}}");
+
+    let mut tick: u32 = 0;
+    let mut scan_idx: usize = 0;
+    loop {
+        // Host command channel (panel pushes scan-list changes here).
+        uart_cmd::poll();
+
+        // Tune to the current scan frequency (RX-only; refuses OOR).
+        if monitoring {
+            let (scan_hz, scan_len) = uart_cmd::scan();
+            let target = scan_hz[scan_idx % scan_len];
+            match unsafe { crate::tune::tune(target) } {
+                crate::tune::TuneResult::Ok { mhz, .. } => {
+                    scan_idx = (scan_idx + 1) % scan_len;
+                    esp_println::println!(
+                        "{{\"t\":{},\"k\":\"tune\",\"mhz\":{}}}",
+                        tick,
+                        mhz
+                    );
+                }
+                crate::tune::TuneResult::OutOfRange { requested } => {
+                    esp_println::println!(
+                        "{{\"t\":{},\"k\":\"tune-err\",\"mhz\":{}}}",
+                        tick, requested
+                    );
+                    scan_idx = (scan_idx + 1) % scan_len;
+                }
+            }
+        }
+        esp_println::println!("{{\"k\":\"dbg\",\"s\":\"loop:top\",\"n\":{}}}", tick);
+        // Busy-wait 1 s on the stable Instant API.
+        let start = esp_hal::time::Instant::now();
+        while start.elapsed() < esp_hal::time::Duration::from_millis(1000) {}
+        esp_println::println!("{{\"k\":\"dbg\",\"s\":\"loop:waited\",\"n\":{}}}", tick);
+        tick += 1;
+
+        let audit = rx::tx_audit();
+        if monitoring {
+            // Snapshot + PSS scan cycle.
+            const SNAP: usize = 512;
+            let mut words = [0u32; SNAP];
+            rx::snapshot_start(0, words.len(), rx::Rate::Msps16);
+            // Bounded poll for the done bit (no infinite loops in the
+            // capture path; ~20 ms max per the audited engine timing).
+            let mut spins = 0u32;
+            while !rx::snapshot_done() && spins < 5_000_000 {
+                spins += 1;
+            }
+            if rx::snapshot_done() {
+                rx::read_bank(0, words.len(), &mut words);
+                // Unpack + feed the sync detector.
+                let mut samples =
+                    [dsp_phy::iq::Sample::ZERO; SNAP];
+                for (k, &w) in words.iter().enumerate() {
+                    samples[k] = dsp_phy::iq::unpack_word(w);
+                }
+                let (n_id2, off, peak, mean) = pss_search(&samples);
+                let quality = if mean > 0 { peak / mean } else { 0 };
+                // Always report the measurement, not just hits: the host
+                // UI shows per-frequency signal state honestly.
+                esp_println::println!(
+                    "{{\"t\":{},\"k\":\"pss\",\"mhz\":{},\"q\":{},\"n2\":{},\"off\":{}}}",
+                    tick,
+                    uart_cmd::scan().0[scan_idx.saturating_sub(1) % uart_cmd::scan().1],
+                    quality,
+                    n_id2,
+                    off
+                );
+                if quality > 10 {
+                    // Cell found: derive PCI from PSS (SSS pending) and
+                    // emit a CellBroadcast event into the heuristics.
+                    let cell = rayhunter_core::event::CellIdentity {
+                        pci: n_id2 as u16,
+                        cell_id: None,
+                        plmn: None,
+                        tac: None,
+                        arfcn: 0, // filled by the tune layer in later tiers
+                        band: None,
+                        sib_count: 0,
+                        lte_priority: None,
+                        legacy_priority: None,
+                    };
+                    let idx = cell_db.observe(cell);
+                    let _ = idx;
+                    let mut alerts: rayhunter_core::heuristic::AlertVec =
+                        [const { None }; 16];
+                    let event = rayhunter_core::event::ControlPlaneEvent::CellBroadcast {
+                        cell,
+                    };
+                    detector.feed(&event, &mut alerts);
+                    for a in alerts.into_iter().flatten() {
+                        esp_println::println!(
+                            "{{\"t\":{},\"k\":\"alert\",\"a\":\"{:?}\",\"s\":\"{:?}\"}}",
+                            tick,
+                            a.analyzer,
+                            a.severity
+                        );
+                    }
+                    esp_println::println!(
+                        "{{\"t\":{},\"k\":\"cell\",\"n2\":{},\"off\":{},\"q\":{}}}",
+                        tick,
+                        n_id2,
+                        off,
+                        quality
+                    );
+                }
+            }
+            esp_println::println!(
+                "{{\"t\":{},\"k\":\"stat\",\"mon\":true,\"txaudit\":{}}}",
+                tick,
+                audit
+            );
+        } else {
+            esp_println::println!("{{\"t\":{},\"k\":\"stat\",\"mon\":false}}", tick);
+        }
+    }
+}
