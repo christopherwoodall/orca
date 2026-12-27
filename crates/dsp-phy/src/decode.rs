@@ -223,20 +223,92 @@ mod tests {
 
     #[test]
     fn viterbi_round_trip() {
-        // 40 PBCH bits: encode then decode with mild noise.
+        // 40 PBCH bits: decode the CLEAN encoded block with ZERO errors
+        // (any traceback bug garbles bits even without noise), then the
+        // mild-noise case must still be error-free (K=7 Viterbi corrects
+        // 2 soft flips in 80 code bits with huge margin).
         let msg: Vec<u8> = (0..40u32).map(|k| (((k * 7 + 3) >> 2) & 1) as u8).collect();
         let soft = encode(&msg);
-        // Add noise: flip sign of a few soft values lightly.
+        // Clean decode.
+        let mut v = Viterbi133_171::new();
+        let mut dec = [0u8; 64];
+        let n_bits = v.decode_into(&soft, &mut dec);
+        assert_eq!(n_bits, 40);
+        let errors = dec[..n_bits]
+            .iter()
+            .zip(msg.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            errors, 0,
+            "clean decode must be bit-exact, got {errors} errors"
+        );
+        // Mild noise: still zero errors.
         let mut noisy = soft.clone();
         noisy[3].0 /= 3;
         noisy[17].1 = -noisy[17].1 / 2;
         let mut v = Viterbi133_171::new();
         let mut dec = [0u8; 64];
         let n_bits = v.decode_into(&noisy, &mut dec);
-        let dec = dec[..n_bits].to_vec();
-        assert_eq!(dec.len(), 40);
-        let errors = dec.iter().zip(msg.iter()).filter(|(a, b)| a != b).count();
-        assert!(errors <= 2, "too many viterbi errors: {errors}");
+        let errors = dec[..n_bits]
+            .iter()
+            .zip(msg.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(errors, 0, "K=7 must correct 2 soft flips, got {errors}");
+        // Symmetry: all-zeros and alternating patterns (state-machine
+        // symmetry bugs show up on degenerate inputs).
+        for name in ["zeros", "alternating", "ones"] {
+            let msg: Vec<u8> = (0..40)
+                .map(|k| match name {
+                    "zeros" => 0,
+                    "alternating" => (k % 2) as u8,
+                    _ => 1,
+                })
+                .collect();
+            let soft = encode(&msg);
+            let mut v = Viterbi133_171::new();
+            let mut dec = [0u8; 64];
+            let n = v.decode_into(&soft, &mut dec);
+            let errors = dec[..n]
+                .iter()
+                .zip(msg.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(errors, 0, "{name} pattern: {errors} errors");
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn viterbi_matches_reference_encoder() {
+        // Cross-check the local test encoder against the public
+        // encode_reference (sim-harness uses it to build PBCH payloads):
+        // both must produce identical soft pairs for the same message.
+        let msg: Vec<u8> = (0..40u32).map(|k| ((k * 5 + 1) & 1) as u8).collect();
+        let local = encode(&msg);
+        // decode_into consumes soft pairs; encode_reference packs the same
+        // code bits 2-per-input into bytes MSB-first. Unpack and compare.
+        let packed = super::encode_reference(&msg);
+        let mut ref_soft = Vec::with_capacity(msg.len());
+        for byte in packed {
+            for bit_idx in 0..4 {
+                let y1 = (byte >> (7 - bit_idx * 2)) & 1;
+                let y2 = (byte >> (6 - bit_idx * 2)) & 1;
+                ref_soft.push(((y1 as i8 * 2 - 1) * 127, (y2 as i8 * 2 - 1) * 127));
+            }
+        }
+        assert_eq!(local.len(), ref_soft.len());
+        for (l, r) in local.iter().zip(ref_soft.iter()) {
+            assert_eq!(l.0.signum(), r.0.signum(), "y1 sign mismatch");
+            assert_eq!(l.1.signum(), r.1.signum(), "y2 sign mismatch");
+        }
+        // And the reference-encoded block decodes cleanly.
+        let mut v = Viterbi133_171::new();
+        let mut dec = [0u8; 64];
+        let n = v.decode_into(&ref_soft, &mut dec);
+        assert_eq!(n, 40);
+        assert!(dec[..n].iter().zip(msg.iter()).all(|(a, b)| a == b));
     }
 
     #[test]
@@ -251,5 +323,50 @@ mod tests {
         assert_eq!(mib.dl_bandwidth, 3);
         assert_eq!(mib.phich, 0b010);
         assert_eq!(mib.sfn, 0xA7);
+    }
+}
+
+#[cfg(test)]
+mod error_path_tests {
+    use super::*;
+
+    /// The only error branch in decode_mib: short input must return None.
+    #[test]
+    fn decode_mib_short_input_rejected() {
+        assert!(decode_mib(&[0u8; 23]).is_none());
+        assert!(decode_mib(&[]).is_none());
+        assert!(decode_mib(&[0u8; 24]).is_some());
+    }
+
+    /// decode_into must clamp to HISTORY_MAX outputs without panicking,
+    /// and truncate safely when the caller's buffer is smaller than the
+    /// block depth.
+    #[test]
+    fn decode_into_bounds_safety() {
+        // Soft block larger than HISTORY_MAX: exactly 96 outputs.
+        let soft: Vec<(i8, i8)> = (0..200)
+            .map(|k| {
+                (
+                    ((k % 2 == 0) as i32 * 254 - 127) as i8,
+                    (((k / 2) % 2 == 0) as i32 * 254 - 127) as i8,
+                )
+            })
+            .collect();
+        let mut v = Viterbi133_171::new();
+        let mut out = [0u8; 128];
+        let n = v.decode_into(&soft, &mut out);
+        assert_eq!(n, HISTORY_MAX);
+        // Caller buffer smaller than depth: must not panic, returns len.
+        let mut small = [0u8; 10];
+        let soft: Vec<(i8, i8)> = (0..40)
+            .map(|k| {
+                (
+                    ((k % 2) as i32 * 254 - 127) as i8,
+                    ((k % 3 == 0) as i32 * 254 - 127) as i8,
+                )
+            })
+            .collect();
+        let n = v.decode_into(&soft, &mut small);
+        assert_eq!(n, small.len());
     }
 }

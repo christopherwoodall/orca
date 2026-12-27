@@ -186,16 +186,24 @@ fn attack_pci_flip_on_same_carrier() {
         events.push(benign_sib1(400, 0x4321, 3000));
     }
     let alerts = feed_all(&mut engine, &events);
-    assert!(
-        alerts.iter().any(|a| a.analyzer == AnalyzerId::CellChange
-            && matches!(
-                a.detail,
-                AlertDetail::UnexpectedCellChange {
-                    old_pci: 301,
-                    new_pci: 400
-                }
-            )),
-        "PCI hijack on same carrier must alert, got: {alerts:?}"
+    let flips: Vec<_> = alerts
+        .iter()
+        .filter(|a| {
+            a.analyzer == AnalyzerId::CellChange
+                && matches!(
+                    a.detail,
+                    AlertDetail::UnexpectedCellChange {
+                        old_pci: 301,
+                        new_pci: 400
+                    }
+                )
+        })
+        .collect();
+    assert_eq!(
+        flips.len(),
+        1,
+        "debounce must yield exactly one alert, got {}: {alerts:?}",
+        flips.len()
     );
 }
 
@@ -208,14 +216,15 @@ fn attack_tac_change_same_pci() {
     ];
     let alerts = feed_all(&mut engine, &events);
     assert!(
-        alerts.iter().any(|a| matches!(
-            a.detail,
-            AlertDetail::UnexpectedTacChange {
-                old_tac: 0x1234,
-                new_tac: 0xBEEF
-            }
-        )),
-        "silent TAC change must alert, got: {alerts:?}"
+        alerts.iter().any(|a| a.analyzer == AnalyzerId::CellChange
+            && matches!(
+                a.detail,
+                AlertDetail::UnexpectedTacChange {
+                    old_tac: 0x1234,
+                    new_tac: 0xBEEF
+                }
+            )),
+        "silent TAC change must alert from CellChange, got: {alerts:?}"
     );
 }
 
@@ -409,13 +418,23 @@ fn cell_db_tracks_and_evicts() {
     db.observe(c);
     assert_eq!(db.len(), 1);
     assert_eq!(db.get(0).unwrap().observations, 2);
-    // Fill past capacity.
+    // Fill past capacity: 32 distinct cells + the original (33 > MAX_CELLS).
+    // The stalest (first-observed, never re-touched) cell must be evicted.
+    let stale_pci = c.pci; // observed at tick 1-2, never again
     for pci in 0..rayhunter_core::cell_db::MAX_CELLS as u16 {
         let mut c2 = c;
         c2.pci = 1000 + pci;
         db.observe(c2);
     }
     assert_eq!(db.len(), rayhunter_core::cell_db::MAX_CELLS);
+    // The stale original is gone; the newest arrivals are present with
+    // exactly one observation.
+    assert!(
+        db.iter().all(|r| r.identity.pci != stale_pci),
+        "stalest cell (pci {stale_pci}) must be evicted"
+    );
+    let newest = db.iter().find(|r| r.identity.pci == 1000).unwrap();
+    assert_eq!(newest.observations, 1);
 }
 
 // ---------- helpers ----------
@@ -500,4 +519,41 @@ fn diagnostic_silent_on_benign_reject_cause() {
             "benign cause {cause} must not alert"
         );
     }
+}
+
+#[test]
+fn attack_2g_redirect_branches() {
+    // UTRAN redirect: informational, not the GERAN High.
+    let mut engine = Engine::new();
+    let events = vec![ControlPlaneEvent::Rrc {
+        msg: RrcMsg::ConnectionRelease {
+            redirected_rat: Some(Rat::Utran),
+        },
+        pci: 301,
+        arfcn: 3000,
+    }];
+    let alerts = feed_all(&mut engine, &events);
+    assert!(
+        alerts.iter().any(|a| matches!(
+            a.detail,
+            AlertDetail::RedirectedToOtherRat { rat: Rat::Utran }
+        ) && a.severity == Severity::Informational),
+        "UTRAN redirect must be informational: {alerts:?}"
+    );
+    // No redirect info at all: silent.
+    let mut engine = Engine::new();
+    let events = vec![ControlPlaneEvent::Rrc {
+        msg: RrcMsg::ConnectionRelease {
+            redirected_rat: None,
+        },
+        pci: 301,
+        arfcn: 3000,
+    }];
+    let alerts = feed_all(&mut engine, &events);
+    assert!(
+        alerts
+            .iter()
+            .all(|a| !matches!(a.detail, AlertDetail::Detected2gDowngrade)),
+        "plain release must not fire GERAN alert: {alerts:?}"
+    );
 }

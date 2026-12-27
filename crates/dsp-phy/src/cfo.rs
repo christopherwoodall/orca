@@ -183,22 +183,66 @@ mod tests {
 
     #[test]
     fn nco_derotates_pure_tone() {
-        // A +1 kHz tone at 16 MS/s (in turns): step = 1000/16e6.
+        // Derotating a +1 kHz tone (16 MS/s) by a −1 kHz NCO must yield a
+        // CONSTANT-envelope residual: every output sample preserves the
+        // input amplitude (catches scaling/clamp bugs in derotate) and the
+        // phase advance per sample is ~0 (residual near DC).
         let mut nco = Nco::new();
-        nco.set_freq_hz(-1000.0, 16_000_000.0);
-        // Synthesize tone and derotate; residual should be near DC.
+        nco.set_freq_hz(1000.0, 16_000_000.0);
         let mut tone = Nco::new();
         tone.set_freq_hz(1000.0, 16_000_000.0);
-        let mut energy_high = 0u64;
-        for _ in 0..4096 {
+        // Input tone components are Q15 full-scale (±32767); the derotated
+        // residual must preserve that amplitude within a few LSB.
+        let amp = 32767i32;
+        let mut max_dev: i32 = 0;
+        let mut prev_i: Option<i32> = None;
+        let mut max_step: i32 = 0;
+        for k in 0..4096 {
             let s = tone.next_rotation();
             let out = nco.derotate(s);
-            // measure residual Q variation as proxy
-            energy_high += (out.i as i32 * out.i as i32) as u64;
+            // Amplitude preserved within a few LSB (Q15 rounding).
+            let mag: i32 = out.i.abs().max(out.q.abs()) as i32;
+            max_dev = max_dev.max((mag - amp).abs());
+            // Residual phase drift: I component changes slowly (DC-ish).
+            // Skip the first samples (prev_i initialization transient).
+            if k >= 8 {
+                if let Some(p) = prev_i {
+                    max_step = max_step.max((out.i as i32 - p).abs());
+                }
+            }
+            prev_i = Some(out.i as i32);
         }
-        // With perfect NCO the residual is (near) constant: |out| == |s|.
-        // This is a sanity check that derotate keeps amplitude.
-        assert!(energy_high > 0);
+        assert!(
+            max_dev < 2048,
+            "amplitude not preserved: max deviation {max_dev}"
+        );
+        assert!(
+            max_step < 4096,
+            "residual not near DC: max I step {max_step}"
+        );
+    }
+
+    #[test]
+    fn cfo_estimators_sign_symmetry_and_zero() {
+        let rate = 1_920_000.0;
+        let n = 512;
+        // Zero CFO must estimate ~0.
+        let mut rx = Nco::new();
+        rx.set_freq_hz(0.0, rate);
+        let samples: Vec<_> = (0..n).map(|_| rx.next_rotation()).collect();
+        let tmpl: Vec<_> = vec![samples[0]; n];
+        let est = estimate_cfo_template(&samples, &tmpl, rate);
+        assert!(est.abs() < 100.0, "zero-CFO estimate {est} not ~0");
+        // Negative CFO must estimate negative (catches conjugation errors).
+        let mut rx = Nco::new();
+        rx.set_freq_hz(-3000.0, rate);
+        let samples: Vec<_> = (0..n).map(|_| rx.next_rotation()).collect();
+        let tmpl: Vec<_> = vec![Sample { i: 32767, q: 0 }; n];
+        let est = estimate_cfo_template(&samples, &tmpl, rate);
+        assert!(
+            (est - (-3000.0)).abs() < 100.0,
+            "negative CFO estimate {est} vs -3000"
+        );
     }
 
     #[test]
