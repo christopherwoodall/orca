@@ -268,6 +268,10 @@ details.foot > div {{ padding:.5rem .8rem 0; }}
 .pf-k {{ min-width:180px; color:var(--faint); font-family:ui-monospace,Menlo,monospace; }}
 .pf-v {{ color:var(--txt); }}
 .pkt-rawblock {{ margin-top:.4rem; border-top:1px solid var(--line); padding-top:.4rem; }}
+.pkt-sampledump {{ margin-top:.4rem; }}
+.pkt-sampledump pre {{ margin:.3rem 0 0; font-size:.62rem; line-height:1.35; color:var(--faint);
+                       max-height:180px; overflow-y:auto; font-family:ui-monospace,Menlo,monospace;
+                       border:1px solid var(--line); border-radius:6px; padding:.4rem .5rem; background:#080c12; }}
 .pkt-rawblock pre {{ margin:.3rem 0 0; font-size:.64rem; color:var(--faint);
                      overflow-wrap:anywhere; white-space:pre-wrap; font-family:ui-monospace,Menlo,monospace; }}
 .pl {{ font-weight:700; font-size:.66rem; letter-spacing:.04em; }}
@@ -988,32 +992,57 @@ function renderPktDetail(key) {{
       const spec = PKT_FIELDS[fkey];
       const [label, fmt, isHex] = spec || [fkey, v => v, false];
       if (isHex && typeof val === 'string' && val.length > 128) {{
-        // IQ payload: size, sample count, duration, first samples decoded
-        const bytes = val.length / 2;
-        const words = bytes / 4;            // 32-bit complex words (I:Q16)
-        const durUs = Math.round(words / 16);   // captured at 16 MS/s
-        let first = '';
-        for (let i = 0; i + 8 <= val.length && i < 48; i += 8) {{
-          const w = parseInt(val.substr(i, 8), 16);
-          const qi = w & 0xfff, ii = (w >> 16) & 0xfff;
-          first += (first ? ' · ' : '') + 'I=' + ii + ' Q=' + qi;
+        // IQ payload — SUPER VERBOSE: decode every sample, compute
+        // stats and a real 512-point FFT power spectrum (client-side).
+        const n = val.length / 8;
+        const re = [], im = [];
+        let minI = 1e9, maxI = -1e9, sumI = 0, minQ = 1e9, maxQ = -1e9, sumQ = 0;
+        for (let i = 0; i < n; i++) {{
+          const w = parseInt(val.substr(i * 8, 8), 16);
+          const q = w & 0xfff, iv = (w >> 16) & 0xfff;
+          re.push(iv); im.push(q);
+          if (iv < minI) minI = iv; if (iv > maxI) maxI = iv; sumI += iv;
+          if (q < minQ) minQ = q; if (q > maxQ) maxQ = q; sumQ += q;
         }}
-        rows += `<div class="pkt-field"><span class="pf-k">${{label}}</span>` +
-                `<span class="pf-v">${{words}} samples · ${{bytes.toLocaleString()}} bytes payload · ~${{durUs}} µs of RF @ 16 MS/s — first samples: ${{first}}… (full hex in the .pcap/.jsonl export)</span></div>`;
+        // 512-point radix-2 FFT (client-side, for the spectrum summary)
+        const N = 512;
+        const bitrev = x => {{ let r = 0; for (let b = 1; b < N; b <<= 1) {{ r = (r << 1) | (x & 1); x >>= 1; }} return r; }};
+        const fr = [], fi = [];
+        for (let i = 0; i < N; i++) {{ const j = bitrev(i); fr.push(re[j]); fi.push(im[j]); }}
+        // DIT butterflies on the reversed order
+        for (let len = 2; len <= N; len <<= 1) {{
+          const half = len >> 1, ang = -2 * Math.PI / len;
+          for (let i = 0; i < N; i += len) {{
+            for (let j = 0; j < half; j++) {{
+              const wr = Math.cos(ang * j), wi = Math.sin(ang * j);
+              const tr = fr[i + j + half] * wr - fi[i + j + half] * wi;
+              const ti = fr[i + j + half] * wi + fi[i + j + half] * wr;
+              fr[i + j + half] = fr[i + j] - tr; fi[i + j + half] = fi[i + j] - ti;
+              fr[i + j] += tr; fi[i + j] += ti;
+            }}
+          }}
+        }}
+        const pow = [];
+        for (let i = 0; i < N; i++) pow.push(fr[i] * fr[i] + fi[i] * fi[i]);
+        const binHz = 16e6 / N;   // 16 MS/s capture
+        const top = pow.map((p, i) => ({{ p, i }})).sort((a, b) => b.p - a.p).slice(0, 6);
+        const maxP = top[0].p || 1;
+        const spec = top.map(t =>
+          `${{((t.i * binHz) / 1e6).toFixed(2)}} MHz ${{t.i < N / 2 ? '+' : '-'}}offset` +
+          ` (${{(100 * t.p / maxP).toFixed(0)}}%)`).join(' · ');
+        rows += `<div class="pkt-field"><span class="pf-k">IQ payload — full decode</span>` +
+          `<span class="pf-v">${{n}} samples · ${{val.length / 2}} bytes · ~${{Math.round(n / 16)}} µs @ 16 MS/s<br>` +
+          `I: min ${{minI}} max ${{maxI}} mean ${{(sumI / n).toFixed(1)}} · Q: min ${{minQ}} max ${{maxQ}} mean ${{(sumQ / n).toFixed(1)}} (12-bit each)<br>` +
+          `<b>FFT (512-pt): strongest bins</b> — ${{spec}}</span></div>`;
+        rows += `<div class="pkt-sampledump"><div class="pf-k">all ${{n}} samples (idx · I · Q · |mag|)</div>` +
+          `<pre>${{Array.from({{length: n}}, (_, i) =>
+            String(i).padStart(3) + '  I=' + String(re[i]).padStart(4) + '  Q=' + String(im[i]).padStart(4) +
+            '  |' + Math.round(Math.hypot(re[i] - 2048, im[i] - 2048))).join(String.fromCharCode(10))}}</pre></div>`;
       }} else {{
         rows += `<div class="pkt-field"><span class="pf-k">${{label}}</span><span class="pf-v">${{fmt(val)}}</span></div>`;
       }}
     }}
-    // Context block: size + routing + per-kind decoded extras
-    const ROUTES = {{
-      pss:  'Packets (SYNC) · Monitor band state · scope PSS marker',
-      tune: 'Packets (PHY) · Monitor retune event',
-      stat: 'Packets (PHY) · safety banner (tx_audit)',
-      iq:   'Packets (PHY) · Scope tab waveform/spectrum · Capture export',
-      cell: 'Packets (L1) · Monitor cell list · Alerts',
-      alert:'Packets (Detect) · Alerts tab · detection engine',
-      cfg:  'Packets (Mgmt) · scan list change'
-    }};
+    // Context block: size + per-kind decoded extras
     let extra = '';
     if (o.k === 'pss') {{
       extra = `<div class="pkt-field"><span class="pf-k">sync decision</span>` +
@@ -1025,7 +1054,6 @@ function renderPktDetail(key) {{
     }}
     el.innerHTML =
       `<div class="pkt-field"><span class="pf-k">record size</span><span class="pf-v">${{line.length}} bytes on the wire</span></div>` +
-      `<div class="pkt-field"><span class="pf-k">routing</span><span class="pf-v">firmware → serial JSONL → panel ingest (key: ${{o.k}}) → ${{ROUTES[o.k] || 'Packets'}}</span></div>` +
       rows + extra +
       `<div class="pkt-rawblock"><div class="pf-k">raw record</div><pre>${{line.replace(/</g,'&lt;')}}</pre></div>`;
   }}
