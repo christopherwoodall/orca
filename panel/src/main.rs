@@ -258,6 +258,17 @@ details.foot > div {{ padding:.5rem .8rem 0; }}
 .about p {{ margin:.6rem 0; font-size:.85rem; color:var(--txt); line-height:1.55; }}
 #alertglossary p {{ margin:.55rem 0; font-size:.8rem; line-height:1.5; color:var(--txt); }}
 .pkt-tools, .pkt-filters {{ display:flex; gap:.45rem; margin:.4rem 0 .6rem; flex-wrap:wrap; }}
+.pkt {{ cursor:pointer; }}
+.pkt:hover {{ background:#10161f; }}
+.pkt-sum {{ flex:1; }}
+.pkt-detail {{ display:none; border-left:2px solid var(--line); margin:0 0 .4rem 1.2rem;
+               padding:.5rem .8rem; background:#0b0f16; border-radius:0 6px 6px 0; }}
+.pkt-field {{ display:flex; gap:1rem; font-size:.72rem; padding:.18rem 0; }}
+.pf-k {{ min-width:180px; color:var(--faint); font-family:ui-monospace,Menlo,monospace; }}
+.pf-v {{ color:var(--txt); }}
+.pkt-rawblock {{ margin-top:.4rem; border-top:1px solid var(--line); padding-top:.4rem; }}
+.pkt-rawblock pre {{ margin:.3rem 0 0; font-size:.64rem; color:var(--faint);
+                     overflow-wrap:anywhere; white-space:pre-wrap; font-family:ui-monospace,Menlo,monospace; }}
 .pl {{ font-weight:700; font-size:.66rem; letter-spacing:.04em; }}
 .pl-phy {{ color:var(--dim); }}
 .pl-sync {{ color:var(--amber); }}
@@ -902,6 +913,73 @@ async function pcapDownload() {{
     URL.revokeObjectURL(a.href);
   }} catch (e) {{}}
 }}
+// Human labels + formatting for every known record field.
+const PKT_FIELDS = {{
+  t:   ['tick', v => v],
+  k:   ['kind', v => v],
+  mhz: ['freq', v => v + ' MHz'],
+  q:   ['PSS peak/mean', v => v],
+  n2:  ['PSS root idx', v => v],
+  off: ['sample offset', v => v],
+  rssi:['RSSI (per-mille FS)', v => v + ' / 1000'],
+  agc: ['AGC index', v => v],
+  sync:['PSS sync', v => v === true ? 'yes' : 'no'],
+  live:['capture live', v => v === true ? 'yes' : 'no'],
+  sv:  ['severity', v => ['info','low','medium','high'][v] ?? v],
+  a:   ['analyzer', v => v],
+  mon: ['monitoring', v => v === true ? 'on' : 'off'],
+  txaudit: ['TX audit (writes to TX reg)', v => v],
+  n:   ['samples', v => v],
+  hex: ['IQ payload', v => 'IQ payload', true],
+  scan:['scan list', v => v],
+  err: ['error', v => v],
+  s:   ['sub', v => v],
+  c:   ['control reg', v => '0x' + (v >>> 0).toString(16)],
+  src: ['source reg', v => '0x' + (v >>> 0).toString(16)],
+  mu:  ['memory-use', v => '0x' + (v >>> 0).toString(16)],
+  wi:  ['write index', v => v],
+  g:   ['gain reg', v => '0x' + (v >>> 0).toString(16)],
+  d:   ['data len', v => v],
+  w0:  ['word[0]', v => '0x' + (v >>> 0).toString(16)],
+  w1:  ['word[1]', v => '0x' + (v >>> 0).toString(16)],
+  w2:  ['word[2]', v => '0x' + (v >>> 0).toString(16)],
+  band:['band', v => v],
+  msg: ['message', v => v]
+}};
+let pktOpen = new Set();   // expanded row keys (tick+kind)
+let pktCache = {{}};         // row key -> raw line (client-side buffer)
+function pktToggle(key) {{
+  if (pktOpen.has(key)) pktOpen.delete(key); else pktOpen.add(key);
+  const det = document.getElementById('pdt-' + key);
+  const row = document.querySelector('.pkt[data-key="' + key + '"] .pkt-sum');
+  if (det) det.style.display = pktOpen.has(key) ? 'block' : 'none';
+  if (row) row.textContent = row.textContent.replace(/[▸▾]/, pktOpen.has(key) ? '▾' : '▸');
+  if (pktOpen.has(key)) renderPktDetail(key);
+}}
+function renderPktDetail(key) {{
+  const el = document.getElementById('pdt-' + key);
+  if (!el) return;
+  const line = pktCache[key];
+  {{
+    if (!line) {{ el.innerHTML = '<div class="pkt-field">record scrolled out of the buffer</div>'; return; }}
+    let o; try {{ o = JSON.parse(line); }} catch (e) {{ el.innerHTML = '<div class="pkt-field">unparseable</div>'; return; }}
+    let rows = '';
+    for (const [key, val] of Object.entries(o)) {{
+      const spec = PKT_FIELDS[key];
+      const [label, fmt, isHex] = spec || [key, v => v, false];
+      if (isHex && typeof val === 'string' && val.length > 128) {{
+        // IQ payload: show first words decoded + length
+        const words = val.length / 8;
+        rows += `<div class="pkt-field"><span class="pf-k">${{label}}</span>` +
+                `<span class="pf-v">I/Q capture: ${{words}} complex samples (32-bit each) — full hex in the .pcap/.jsonl export</span></div>`;
+      }} else {{
+        rows += `<div class="pkt-field"><span class="pf-k">${{label}}</span><span class="pf-v">${{fmt(val)}}</span></div>`;
+      }}
+    }}
+    el.innerHTML = rows +
+      `<div class="pkt-rawblock"><div class="pf-k">raw record</div><pre>${{line.replace(/</g,'&lt;')}}</pre></div>`;
+  }}
+}}
 function pktRow(l) {{
   let o; try {{ o = JSON.parse(l); }} catch (e) {{ return ''; }}
   const kind = o.k || '?';
@@ -909,9 +987,14 @@ function pktRow(l) {{
   const sum = (PKT_SUMMARY[kind] || (() => kind))(o);
   const cls = layer === 'Detect' ? 'pl-detect' : layer === 'SYNC' ? 'pl-sync' :
               layer === 'L1' ? 'pl-l1' : layer === 'Mgmt' ? 'pl-mgmt' : 'pl-phy';
-  return `<div class="cap-tr pkt"><span class="rmeta">${{o.t ?? ''}}</span>` +
+  const t = o.t ?? '';
+  const key = t + '-' + kind;      // unique within a tick (one record per kind)
+  pktCache[key] = l;
+  const isOpen = pktOpen.has(key);
+  return `<div class="cap-tr pkt" data-key="${{key}}" onclick="pktToggle('${{key}}')"><span class="rmeta">${{t}}</span>` +
          `<span class="pl ${{cls}}">${{layer}}</span>` +
-         `<span class="rmeta">${{sum}}</span></div>`;
+         `<span class="rmeta pkt-sum">${{sum}} ${{isOpen ? '▾' : '▸'}}</span></div>` +
+         `<div class="pkt-detail" id="pdt-${{key}}" style="display:${{isOpen ? 'block' : 'none'}}"></div>`;
 }}
 async function pktTick() {{
   if (document.getElementById('pane-packets').style.display === 'none') return;
@@ -921,9 +1004,13 @@ async function pktTick() {{
     if (!r.ok) return;
     const j = await r.json();
     const shown = j.lines.slice(-300).reverse();
+    pktCache = {{}};
     document.getElementById('pktlist').innerHTML = shown.map(pktRow).join('');
     document.getElementById('pktinfo').textContent =
       j.n + ' packets' + (pktPaused ? ' (paused)' : '');
+    // Re-populate any rows the user has expanded (the list rebuild
+    // wipes their detail panes).
+    for (const key of pktOpen) renderPktDetail(key);
   }} catch (e) {{}}
 }}
 setInterval(pktTick, 1200);
