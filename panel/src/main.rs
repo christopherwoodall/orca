@@ -258,6 +258,7 @@ details.foot > div {{ padding:.5rem .8rem 0; }}
 .about p {{ margin:.6rem 0; font-size:.85rem; color:var(--txt); line-height:1.55; }}
 #alertglossary p {{ margin:.55rem 0; font-size:.8rem; line-height:1.5; color:var(--txt); }}
 .pkt-tools, .pkt-filters {{ display:flex; gap:.45rem; margin:.4rem 0 .6rem; flex-wrap:wrap; }}
+#pktlist {{ max-height:52vh; overflow-y:auto; scrollbar-width:thin; }}
 .pkt {{ cursor:pointer; }}
 .pkt:hover {{ background:#10161f; }}
 .pkt-sum {{ flex:1; }}
@@ -506,6 +507,7 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="ct"><h2>Air interface</h2><span id="pktinfo">0 packets</span></div>
 <div class="pkt-tools">
 <button class="preset" id="pkt-pause" onclick="pktPause()">Pause</button>
+<button class="preset" id="pkt-follow" onclick="pktFollowToggle()" style="border-color:var(--blue)">Follow ✓</button>
 <button class="preset" id="pkt-clear" onclick="pktClear()">Clear</button>
 <button class="preset" id="pkt-pcap" onclick="pcapDownload()">Download .pcap</button>
 </div>
@@ -996,6 +998,10 @@ function pktRow(l) {{
          `<span class="rmeta pkt-sum">${{sum}} ${{isOpen ? '▾' : '▸'}}</span></div>` +
          `<div class="pkt-detail" id="pdt-${{key}}" style="display:${{isOpen ? 'block' : 'none'}}"></div>`;
 }}
+// Follow mode: like a terminal — while ON the list auto-scrolls to the
+// newest row; scrolling up manually turns it off (and back on if you
+// return to the bottom).
+let pktFollow = true;
 async function pktTick() {{
   if (document.getElementById('pane-packets').style.display === 'none') return;
   if (pktPaused) return;
@@ -1003,17 +1009,62 @@ async function pktTick() {{
     const r = await fetch('/api/all');
     if (!r.ok) return;
     const j = await r.json();
-    const shown = j.lines.slice(-300).reverse();
+    const list = document.getElementById('pktlist');
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+    // Anchor: first VISIBLE row when following is off, so the rebuild
+    // (which trims the head of the buffer) doesn't yank the view.
+    let anchorKey = null, anchorViewTop = 0, anchorContentTop = 0;
+    if (!pktFollow) {{
+      const lrect = list.getBoundingClientRect();
+      for (const r of list.querySelectorAll('.pkt')) {{
+        if (r.getBoundingClientRect().bottom > lrect.top) {{
+          anchorKey = r.dataset.key;
+          anchorViewTop = r.getBoundingClientRect().top - lrect.top;
+          anchorContentTop = anchorViewTop + list.scrollTop;
+          break;
+        }}
+      }}
+    }}
+    const shown = j.lines.slice(-300);   // chronological: oldest first
     pktCache = {{}};
-    document.getElementById('pktlist').innerHTML = shown.map(pktRow).join('');
+    list.innerHTML = shown.map(pktRow).join('');
     document.getElementById('pktinfo').textContent =
-      j.n + ' packets' + (pktPaused ? ' (paused)' : '');
+      j.n + ' packets' + (pktPaused ? ' (paused)' : '') + (pktFollow ? '' : ' · paused scroll');
+    if (pktFollow && atBottom) {{
+      list.scrollTop = list.scrollHeight;
+    }} else if (anchorKey) {{
+      // Keep the anchored row at the same viewport position.
+      const a = list.querySelector('.pkt[data-key="' + anchorKey + '"]');
+      if (a) {{
+        const lrect = list.getBoundingClientRect();
+        const nowContentTop = a.getBoundingClientRect().top - lrect.top + list.scrollTop;
+        list.scrollTop = nowContentTop - anchorViewTop;
+      }}
+    }}
     // Re-populate any rows the user has expanded (the list rebuild
     // wipes their detail panes).
     for (const key of pktOpen) renderPktDetail(key);
   }} catch (e) {{}}
 }}
+function pktFollowToggle() {{
+  pktFollow = !pktFollow;
+  const b = document.getElementById('pkt-follow');
+  b.textContent = pktFollow ? 'Follow ✓' : 'Follow';
+  b.style.borderColor = pktFollow ? 'var(--blue)' : 'var(--line)';
+  if (pktFollow) {{
+    const list = document.getElementById('pktlist');
+    list.scrollTop = list.scrollHeight;
+  }}
+}}
 setInterval(pktTick, 1200);
+document.addEventListener('DOMContentLoaded', () => {{
+  const list = document.getElementById('pktlist');
+  list.addEventListener('scroll', () => {{
+    if (pktPaused) return;
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+    if (atBottom !== pktFollow) pktFollowToggle();
+  }}, {{ passive: true }});
+}});
 
 // ---- Alerts tab ----
 const SEV_NAMES = ['Informational', 'Low', 'Medium', 'High'];
