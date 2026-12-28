@@ -951,12 +951,20 @@ const PKT_FIELDS = {{
 let pktOpen = new Set();   // expanded row keys (tick+kind)
 let pktCache = {{}};         // row key -> raw line (client-side buffer)
 function pktToggle(key) {{
-  if (pktOpen.has(key)) pktOpen.delete(key); else pktOpen.add(key);
+  const wasOpen = pktOpen.has(key);
+  if (wasOpen) pktOpen.delete(key); else pktOpen.add(key);
   const det = document.getElementById('pdt-' + key);
-  const row = document.querySelector('.pkt[data-key="' + key + '"] .pkt-sum');
+  const row = document.querySelector('.pkt[data-key="' + key + '"]');
   if (det) det.style.display = pktOpen.has(key) ? 'block' : 'none';
-  if (row) row.textContent = row.textContent.replace(/[▸▾]/, pktOpen.has(key) ? '▾' : '▸');
-  if (pktOpen.has(key)) renderPktDetail(key);
+  if (row) row.querySelector('.pkt-sum').textContent =
+    row.querySelector('.pkt-sum').textContent.replace(/[▸▾]/, pktOpen.has(key) ? '▾' : '▸');
+  if (pktOpen.has(key)) {{
+    // Expanding a row = inspecting: freeze the view so the detail pane
+    // stays put instead of being carried away by follow mode.
+    if (pktFollow) pktFollowToggle();
+    row?.scrollIntoView({{ block: 'center' }});
+    renderPktDetail(key);
+  }}
 }}
 function renderPktDetail(key) {{
   const el = document.getElementById('pdt-' + key);
@@ -1002,6 +1010,12 @@ function pktRow(l) {{
 // newest row; scrolling up manually turns it off (and back on if you
 // return to the bottom).
 let pktFollow = true;
+let pktProg = 0;   // guard: programmatic scrolls must not touch follow mode
+function pktScrollTo(list, top) {{
+  pktProg = 1;
+  list.scrollTop = top;
+  requestAnimationFrame(() => {{ pktProg = 0; }});
+}}
 async function pktTick() {{
   if (document.getElementById('pane-packets').style.display === 'none') return;
   if (pktPaused) return;
@@ -1019,7 +1033,9 @@ async function pktTick() {{
       for (const r of list.querySelectorAll('.pkt')) {{
         if (r.getBoundingClientRect().bottom > lrect.top) {{
           anchorKey = r.dataset.key;
-          anchorViewTop = r.getBoundingClientRect().top - lrect.top;
+          // Clamp: a row clipped at the top edge has a negative offset;
+          // leaving it negative nudges the view down on every refresh.
+          anchorViewTop = Math.max(0, r.getBoundingClientRect().top - lrect.top);
           anchorContentTop = anchorViewTop + list.scrollTop;
           break;
         }}
@@ -1031,14 +1047,14 @@ async function pktTick() {{
     document.getElementById('pktinfo').textContent =
       j.n + ' packets' + (pktPaused ? ' (paused)' : '') + (pktFollow ? '' : ' · paused scroll');
     if (pktFollow && atBottom) {{
-      list.scrollTop = list.scrollHeight;
+      pktScrollTo(list, list.scrollHeight);
     }} else if (anchorKey) {{
       // Keep the anchored row at the same viewport position.
       const a = list.querySelector('.pkt[data-key="' + anchorKey + '"]');
       if (a) {{
         const lrect = list.getBoundingClientRect();
         const nowContentTop = a.getBoundingClientRect().top - lrect.top + list.scrollTop;
-        list.scrollTop = nowContentTop - anchorViewTop;
+        pktScrollTo(list, nowContentTop - anchorViewTop);
       }}
     }}
     // Re-populate any rows the user has expanded (the list rebuild
@@ -1053,14 +1069,14 @@ function pktFollowToggle() {{
   b.style.borderColor = pktFollow ? 'var(--blue)' : 'var(--line)';
   if (pktFollow) {{
     const list = document.getElementById('pktlist');
-    list.scrollTop = list.scrollHeight;
+    pktScrollTo(list, list.scrollHeight);
   }}
 }}
 setInterval(pktTick, 1200);
 document.addEventListener('DOMContentLoaded', () => {{
   const list = document.getElementById('pktlist');
   list.addEventListener('scroll', () => {{
-    if (pktPaused) return;
+    if (pktPaused || pktProg) return;   // ignore our own scroll writes
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
     if (atBottom !== pktFollow) pktFollowToggle();
   }}, {{ passive: true }});
