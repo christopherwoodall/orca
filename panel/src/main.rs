@@ -883,10 +883,20 @@ setInterval(scope, 1200);
 //   SYNC = PSS/SSS correlation results
 //   L1   = decoded transport bits (PBCH/MIB once wired)
 //   L3/NAS = RRC/NAS events (paging, identity — future)
-const PKT_LAYERS = {{
-  tune: 'PHY', stat: 'PHY', pss: 'SYNC', cell: 'L1', iq: 'PHY',
+const PKT_LAYERS = {{  tune: 'PHY', stat: 'PHY', pss: 'SYNC', cell: 'L1', iq: 'PHY',
   cfg: 'Mgmt', alert: 'Detect'
 }};
+// Client-side band plan (mirrors the panel's band_label match order).
+function bandOf(mhz) {{
+  if (mhz >= 2620 && mhz <= 2690) return 'B7/n7 FDD downlink';
+  if (mhz >= 2496 && mhz <= 2690) return 'B41/n41 TDD (US 5G mid-band)';
+  if (mhz >= 2350 && mhz <= 2360) return 'B30 WCS / B40 — next to SiriusXM satellite radio';
+  if (mhz >= 2110 && mhz <= 2155) return 'B4/66 AWS FDD downlink';
+  if (mhz >= 2156 && mhz <= 2200) return 'B1/n1 FDD downlink';
+  if (mhz >= 1930 && mhz <= 1995) return 'B2/25 PCS FDD downlink';
+  if (mhz >= 1805 && mhz <= 1880) return 'B3/n3 FDD downlink';
+  return 'outside the known band plan';
+}}
 const PKT_SUMMARY = {{
   tune: r => 'Tune → ' + (r.mhz ?? '?') + ' MHz',
   stat: r => 'Status: tx_audit=' + (r.txaudit ?? '?') + (r.mon === false ? ' (monitoring off)' : ''),
@@ -974,19 +984,49 @@ function renderPktDetail(key) {{
     if (!line) {{ el.innerHTML = '<div class="pkt-field">record scrolled out of the buffer</div>'; return; }}
     let o; try {{ o = JSON.parse(line); }} catch (e) {{ el.innerHTML = '<div class="pkt-field">unparseable</div>'; return; }}
     let rows = '';
-    for (const [key, val] of Object.entries(o)) {{
-      const spec = PKT_FIELDS[key];
-      const [label, fmt, isHex] = spec || [key, v => v, false];
+    for (const [fkey, val] of Object.entries(o)) {{
+      const spec = PKT_FIELDS[fkey];
+      const [label, fmt, isHex] = spec || [fkey, v => v, false];
       if (isHex && typeof val === 'string' && val.length > 128) {{
-        // IQ payload: show first words decoded + length
-        const words = val.length / 8;
+        // IQ payload: size, sample count, duration, first samples decoded
+        const bytes = val.length / 2;
+        const words = bytes / 4;            // 32-bit complex words (I:Q16)
+        const durUs = Math.round(words / 16);   // captured at 16 MS/s
+        let first = '';
+        for (let i = 0; i + 8 <= val.length && i < 48; i += 8) {{
+          const w = parseInt(val.substr(i, 8), 16);
+          const qi = w & 0xfff, ii = (w >> 16) & 0xfff;
+          first += (first ? ' · ' : '') + 'I=' + ii + ' Q=' + qi;
+        }}
         rows += `<div class="pkt-field"><span class="pf-k">${{label}}</span>` +
-                `<span class="pf-v">I/Q capture: ${{words}} complex samples (32-bit each) — full hex in the .pcap/.jsonl export</span></div>`;
+                `<span class="pf-v">${{words}} samples · ${{bytes.toLocaleString()}} bytes payload · ~${{durUs}} µs of RF @ 16 MS/s — first samples: ${{first}}… (full hex in the .pcap/.jsonl export)</span></div>`;
       }} else {{
         rows += `<div class="pkt-field"><span class="pf-k">${{label}}</span><span class="pf-v">${{fmt(val)}}</span></div>`;
       }}
     }}
-    el.innerHTML = rows +
+    // Context block: size + routing + per-kind decoded extras
+    const ROUTES = {{
+      pss:  'Packets (SYNC) · Monitor band state · scope PSS marker',
+      tune: 'Packets (PHY) · Monitor retune event',
+      stat: 'Packets (PHY) · safety banner (tx_audit)',
+      iq:   'Packets (PHY) · Scope tab waveform/spectrum · Capture export',
+      cell: 'Packets (L1) · Monitor cell list · Alerts',
+      alert:'Packets (Detect) · Alerts tab · detection engine',
+      cfg:  'Packets (Mgmt) · scan list change'
+    }};
+    let extra = '';
+    if (o.k === 'pss') {{
+      extra = `<div class="pkt-field"><span class="pf-k">sync decision</span>` +
+              `<span class="pf-v">threshold q&gt;60 (noise floor measured: median 9, p99 19) — ${{o.sync === true ? 'ABOVE threshold' : 'below threshold'}}${{o.sync === true ? '' : ', no sync claimed'}}</span></div>`;
+    }}
+    if (o.k === 'tune') {{
+      extra = `<div class="pkt-field"><span class="pf-k">band plan</span>` +
+              `<span class="pf-v">${{bandOf(o.mhz)}}${{(o.mhz >= 1842 && o.mhz <= 2209) ? ' · tuned via the 6/5 LO divider (alt envelope)' : ' · normal LO envelope'}}</span></div>`;
+    }}
+    el.innerHTML =
+      `<div class="pkt-field"><span class="pf-k">record size</span><span class="pf-v">${{line.length}} bytes on the wire</span></div>` +
+      `<div class="pkt-field"><span class="pf-k">routing</span><span class="pf-v">firmware → serial JSONL → panel ingest (key: ${{o.k}}) → ${{ROUTES[o.k] || 'Packets'}}</span></div>` +
+      rows + extra +
       `<div class="pkt-rawblock"><div class="pf-k">raw record</div><pre>${{line.replace(/</g,'&lt;')}}</pre></div>`;
   }}
 }}
