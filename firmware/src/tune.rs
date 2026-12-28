@@ -47,8 +47,12 @@ pub struct BandPlan {
 }
 
 /// Bands reachable on the bare ESP32-S3 (RX only).
-pub const BANDS: [BandPlan; 4] = [
-    BandPlan { band: 2, name: "B2 PCS", dl_low_mhz: 1930, dl_high_mhz: 1990 },
+pub const BANDS: [BandPlan; 8] = [
+    BandPlan { band: 2, name: "B2 PCS", dl_low_mhz: 1930, dl_high_mhz: 1995 },
+    BandPlan { band: 25, name: "B25 PCS", dl_low_mhz: 1930, dl_high_mhz: 1995 },
+    BandPlan { band: 4, name: "B4 AWS", dl_low_mhz: 2110, dl_high_mhz: 2155 },
+    BandPlan { band: 66, name: "B66 AWS", dl_low_mhz: 2110, dl_high_mhz: 2155 },
+    BandPlan { band: 30, name: "B30 WCS", dl_low_mhz: 2350, dl_high_mhz: 2360 },
     BandPlan { band: 40, name: "B40", dl_low_mhz: 2350, dl_high_mhz: 2360 },
     BandPlan { band: 41, name: "B41", dl_low_mhz: 2496, dl_high_mhz: 2690 },
     BandPlan { band: 7, name: "B7", dl_low_mhz: 2620, dl_high_mhz: 2690 },

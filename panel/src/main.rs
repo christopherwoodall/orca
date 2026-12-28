@@ -86,10 +86,11 @@ fn band_label(mhz: u32) -> (&'static str, &'static str, &'static str) {
     match mhz {
         2620..=2690 => ("B7/n7", "FDD", "b7"),
         2496..=2690 => ("B41/n41", "TDD", "b41"),
-        2350..=2360 => ("B40/n40", "TDD", "b40"),
-        1930..=1990 => ("B2/n2", "FDD", "b2"),
+        2350..=2360 => ("B30·B40/n40", "TDD·FDD", "b40"),
+        2110..=2155 => ("B4/66·n66", "FDD", "b4"),
+        2156..=2200 => ("B1/n1", "FDD", "b1"),
+        1930..=1995 => ("B2/25·n25", "FDD", "b2"),
         1805..=1880 => ("B3/n3", "FDD", "b3"),
-        2110..=2170 => ("B1/n1", "FDD", "b1"),
         1842..=2209 => ("—", "unlicensed", "bx"),
         _ => ("—", "", "bx"),
     }
@@ -256,6 +257,13 @@ details.foot > div {{ padding:.5rem .8rem 0; }}
 
 .about p {{ margin:.6rem 0; font-size:.85rem; color:var(--txt); line-height:1.55; }}
 #alertglossary p {{ margin:.55rem 0; font-size:.8rem; line-height:1.5; color:var(--txt); }}
+.pkt-tools, .pkt-filters {{ display:flex; gap:.45rem; margin:.4rem 0 .6rem; flex-wrap:wrap; }}
+.pl {{ font-weight:700; font-size:.66rem; letter-spacing:.04em; }}
+.pl-phy {{ color:var(--dim); }}
+.pl-sync {{ color:var(--amber); }}
+.pl-l1 {{ color:var(--green); }}
+.pl-mgmt {{ color:var(--blue); }}
+.pl-detect {{ color:var(--red); }}
 #alertglossary b {{ color:#fff; }}
 .noalerts {{ padding:1.4rem .6rem; color:var(--dim); font-size:.82rem; text-align:center; }}
 .alertrec {{ border:1px solid var(--line); border-left:3px solid var(--dim); border-radius:8px;
@@ -417,6 +425,7 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="tabs" role="tablist">
 <button class="tab on" id="tab-mon" onclick="showTab('mon')" role="tab">Monitor</button>
 <button class="tab" id="tab-scope" onclick="showTab('scope')" role="tab">RF Scope</button>
+<button class="tab" id="tab-packets" onclick="showTab('packets')" role="tab">Packets</button>
 <button class="tab" id="tab-alerts" onclick="showTab('alerts')" role="tab">Alerts</button>
 <button class="tab" id="tab-cap" onclick="showTab('cap')" role="tab">Capture</button>
 <button class="tab" id="tab-about" onclick="showTab('about')" role="tab">About</button>
@@ -442,15 +451,18 @@ button.go:active {{ background:#2f7fe0; }}
 <div class="ct"><h2>Scan configuration</h2><span>RX-only · LO-validated</span></div>
 <div class="presets">
 <button class="preset" onclick="preset('2595,2680,2665,1950')">US default (B41·B7·B2)</button>
+<button class="preset" onclick="preset('2550,2600,2650')">B41/n41 5G mid-band</button>
 <button class="preset" onclick="preset('2680,2665')">B7 only</button>
-<button class="preset" onclick="preset('1950')">B2 PCS (alt LO)</button>
+<button class="preset" onclick="preset('2355')">B30 WCS (SiriusXM fringe)</button>
+<button class="preset" onclick="preset('2130,2115')">B4/66 AWS (6/5 LO)</button>
+<button class="preset" onclick="preset('1950,1975')">B2/25 PCS</button>
 </div>
 <div class="row">
 <input id="scan" value="{scan}" autocapitalize="off" spellcheck="false" inputmode="numeric"/>
 <button class="go" onclick="apply()">Apply</button>
 <span id="msg"></span>
 </div>
-<details class="foot"><summary>Band reference</summary><div>MHz, comma-separated. Reachable: B41/n41 2496–2690 · B7/n7 2620–2690 · B40/n40 2350–2360 · B2/n2 1930–1990 (via 6/5 LO divider).</div></details>
+<details class="foot"><summary>Band reference</summary><div>MHz, comma-separated. Reachable downlinks: B41/n41 2496–2690 (US 5G mid-band) · B7/n7 2620–2690 · B30/B40 2350–2360 (WCS, next to SiriusXM satellite radio) · B2/25 1930–1995 (PCS) · B4/66 2110–2155 and B1 2110–2200 (AWS, via the 6/5 LO divider — 1842–2209 MHz envelope).</div></details>
 </div>
 
 <div class="card">
@@ -477,6 +489,25 @@ button.go:active {{ background:#2f7fe0; }}
 <details class="foot"><summary>How the scope works</summary><div>Raw samples streamed from the undocumented Wi-Fi dump engine (DMA ring over 2×64 KB SRAM) on the currently tuned 4G LTE / 5G NR band. Waveform shows the downlink signal; the spectrum and waterfall reveal carriers, interference and bursts across the captured bandwidth. Receive-only; no transmission ever occurs (tx_audit stays 0).</div></details>
 </div>
 </div><!-- /pane-scope -->
+
+<div id="pane-packets" style="display:none">
+<div class="card">
+<div class="ct"><h2>Air interface</h2><span id="pktinfo">0 packets</span></div>
+<div class="pkt-tools">
+<button class="preset" id="pkt-pause" onclick="pktPause()">Pause</button>
+<button class="preset" id="pkt-clear" onclick="pktClear()">Clear</button>
+<button class="preset" id="pkt-pcap" onclick="pcapDownload()">Download .pcap</button>
+</div>
+<div class="pkt-filters" id="pktfilters"></div>
+<div class="cap-table">
+<div class="cap-tr cap-h"><span>time</span><span>layer</span><span>summary</span></div>
+<div id="pktlist"></div>
+</div>
+<details class="foot"><summary>What is a "packet" here?</summary><div>
+Each row is one decoded event from the air interface, presented Wireshark-style (time · protocol layer · summary). LTE downlink channels broadcast continuously; as the decode chain grows (PSS sync → SSS → PCI → PBCH/MIB → paging), each decoded element appears here as its own row. Phones are never identified by IMSI on the air — LTE uses temporary identities (S-TMSI/GUTI) — so device activity shows up as paging and RRC events per cell. The .pcap export opens in Wireshark/tshark for offline analysis.
+</div></details>
+</div>
+</div><!-- /pane-packets -->
 
 <div id="pane-alerts" style="display:none">
 <div class="card">
@@ -568,7 +599,7 @@ function bandRow(b) {{
 }}
 
 function showTab(t) {{
-  for (const k of ['mon','scope','alerts','cap','about']) {{
+  for (const k of ['mon','scope','packets','alerts','cap','about']) {{
     document.getElementById('pane-'+k).style.display = (k===t) ? '' : 'none';
     document.getElementById('tab-'+k).classList.toggle('on', k===t);
   }}
@@ -832,6 +863,70 @@ async function scope() {{
   }} catch (e) {{}}
 }}
 setInterval(scope, 1200);
+
+// ---- Packets tab: Wireshark-style air-interface event list ----
+// Layer model (grows as the decode chain lands):
+//   PHY  = radio/front-end events (tune, capture health, power)
+//   SYNC = PSS/SSS correlation results
+//   L1   = decoded transport bits (PBCH/MIB once wired)
+//   L3/NAS = RRC/NAS events (paging, identity — future)
+const PKT_LAYERS = {{
+  tune: 'PHY', stat: 'PHY', pss: 'SYNC', cell: 'L1', iq: 'PHY',
+  cfg: 'Mgmt', alert: 'Detect'
+}};
+const PKT_SUMMARY = {{
+  tune: r => 'Tune → ' + (r.mhz ?? '?') + ' MHz',
+  stat: r => 'Status: tx_audit=' + (r.txaudit ?? '?') + (r.mon === false ? ' (monitoring off)' : ''),
+  pss: r => 'PSS search @ ' + (r.mhz ?? '?') + ' MHz — q=' + (r.q ?? '?') +
+            (r.sync === true ? ' SYNC (root ' + (r.n2 ?? '?') + ')' : ' no sync'),
+  cell: r => 'Cell: PCI-root ' + (r.n2 ?? '?') + ' q=' + (r.q ?? '?'),
+  iq: r => 'IQ capture (' + (r.mhz ?? '?') + ' MHz, ' + (r.n ?? 0) + ' words)',
+  cfg: r => 'Config: ' + (r.scan ?? r.err ?? '?'),
+  alert: r => 'Detection: ' + (r.a ?? '?')
+}};
+let pktPaused = false;
+function pktPause() {{
+  pktPaused = !pktPaused;
+  document.getElementById('pkt-pause').textContent = pktPaused ? 'Resume' : 'Pause';
+}}
+function pktClear() {{ renderPackets(); }}
+async function pcapDownload() {{
+  try {{
+    const r = await fetch('/api/pcap');
+    if (!r.ok) return;
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'orca-session-' + Date.now() + '.pcap';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }} catch (e) {{}}
+}}
+function pktRow(l) {{
+  let o; try {{ o = JSON.parse(l); }} catch (e) {{ return ''; }}
+  const kind = o.k || '?';
+  const layer = PKT_LAYERS[kind] || kind;
+  const sum = (PKT_SUMMARY[kind] || (() => kind))(o);
+  const cls = layer === 'Detect' ? 'pl-detect' : layer === 'SYNC' ? 'pl-sync' :
+              layer === 'L1' ? 'pl-l1' : layer === 'Mgmt' ? 'pl-mgmt' : 'pl-phy';
+  return `<div class="cap-tr pkt"><span class="rmeta">${{o.t ?? ''}}</span>` +
+         `<span class="pl ${{cls}}">${{layer}}</span>` +
+         `<span class="rmeta">${{sum}}</span></div>`;
+}}
+async function pktTick() {{
+  if (document.getElementById('pane-packets').style.display === 'none') return;
+  if (pktPaused) return;
+  try {{
+    const r = await fetch('/api/all');
+    if (!r.ok) return;
+    const j = await r.json();
+    const shown = j.lines.slice(-300).reverse();
+    document.getElementById('pktlist').innerHTML = shown.map(pktRow).join('');
+    document.getElementById('pktinfo').textContent =
+      j.n + ' packets' + (pktPaused ? ' (paused)' : '');
+  }} catch (e) {{}}
+}}
+setInterval(pktTick, 1200);
 
 // ---- Alerts tab ----
 const SEV_NAMES = ['Informational', 'Low', 'Medium', 'High'];
@@ -1365,6 +1460,45 @@ pub fn run(port: String) -> std::io::Result<()> {
                     }
                 }
                 ("200 OK", "ok".to_string(), "text/plain")
+            }
+            "/api/pcap" => {
+                // Wireshark-openable capture of the session's telemetry
+                // records: classic pcap global header + per-record packet
+                // headers, DLT_USER0 (147), payload = the raw JSONL line.
+                let s = state.lock().unwrap();
+                let mut pcap: Vec<u8> = Vec::with_capacity(4096);
+                // pcap global header (little-endian): magic, v2.4, tz=0,
+                // sigfigs=0, snaplen, network=147 (DLT_USER0).
+                pcap.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+                pcap.extend_from_slice(&2u16.to_le_bytes());
+                pcap.extend_from_slice(&4u16.to_le_bytes());
+                pcap.extend_from_slice(&0i32.to_le_bytes());
+                pcap.extend_from_slice(&0u32.to_le_bytes());
+                pcap.extend_from_slice(&65535u32.to_le_bytes());
+                pcap.extend_from_slice(&147u32.to_le_bytes());
+                let mut cap = 0u32;
+                for l in &s.lines {
+                    if l.contains("\"k\":\"dbg\"") || l.len() > 65_000 {
+                        continue;
+                    }
+                    cap = cap.wrapping_add(1);
+                    let b = l.as_bytes();
+                    // Packet header: ts_sec, ts_usec, incl_len, orig_len.
+                    // Use the record's tick where parseable as pseudo-time.
+                    let t = json_num(l, "t").unwrap_or(cap as i64) as u64;
+                    pcap.extend_from_slice(&(t as u32).to_le_bytes());
+                    pcap.extend_from_slice(&0u32.to_le_bytes());
+                    pcap.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    pcap.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    pcap.extend_from_slice(b);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.tcpdump.pcap\r\nContent-Length: {}\r\nConnection: close\r\nContent-Disposition: attachment; filename=\"orca-session.pcap\"\r\n\r\n",
+                    pcap.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&pcap);
+                continue;
             }
             "/api/alerts" => {
                 let s = state.lock().unwrap();
